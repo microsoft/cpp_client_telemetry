@@ -30,6 +30,7 @@
 #include "JavaDataViewerProxy.hpp"
 #include "JniConvertors.hpp"
 #include "LogManagerBase.hpp"
+#include "api/LogManagerImpl.hpp"
 #include "WrapperLogManager.hpp"
 #ifdef HAVE_MAT_LOGGING
 #include "android/log.h"
@@ -71,7 +72,14 @@ extern "C"
         JNIEnv* /* env */,
         jclass /* LogManager.class */)
     {
-        return static_cast<jint>(WrapperLogManager::FlushAndTeardown());
+        MATSDK_TRY
+        {
+            return static_cast<jint>(WrapperLogManager::FlushAndTeardown());
+        }
+        MATSDK_CATCH(...)
+        {
+            return static_cast<jint>(STATUS_EFAIL);
+        }
     }
 
     JNIEXPORT jint JNICALL
@@ -1167,7 +1175,24 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
     {
         return;
     }
-    logManager->FlushAndTeardown();
+    bool stopped = false;
+    MATSDK_TRY
+    {
+        stopped = static_cast<LogManagerImpl*>(logManager)->FlushAndTeardownWithStatus();
+    }
+    MATSDK_CATCH(...)
+    {
+        stopped = false;
+    }
+    if (!stopped)
+    {
+        if (auto errorClass = env->FindClass("java/lang/IllegalStateException"))
+        {
+            env->ThrowNew(errorClass, "Telemetry shutdown did not complete");
+            env->DeleteLocalRef(errorClass);
+        }
+        return;
+    }
 
     // FlushAndTeardown is terminal: LogManagerImpl sets m_alive to false and GetLogger() returns
     // nullptr from then on, and nothing sets it back, so no further viewer callback can occur.

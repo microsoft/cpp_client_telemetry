@@ -19,6 +19,7 @@
 #include <LogManager.hpp>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -891,6 +892,104 @@ TEST(APITest, C_API_Test)
 }
 
 #ifdef HAVE_MAT_JSONHPP
+TEST(APITest, C_API_SharedClientsReleaseTheirOwnLeases)
+{
+    const char* hostConfig = JSON_CONFIG({
+        "name": "shared-capi-host",
+        "config": { "host": "shared-capi-host" },
+        "maxTeardownUploadTimeInSec": 0
+    });
+    const char* guestConfig = JSON_CONFIG({
+        "name": "shared-capi-guest",
+        "config": { "host": "shared-capi-host" }
+    });
+    const char* wildcardConfig = JSON_CONFIG({
+        "name": "shared-capi-guest",
+        "config": { "host": "*" },
+        "maxTeardownUploadTimeInSec": 0
+    });
+    const char* conflictingConfig = JSON_CONFIG({
+        "name": "shared-capi-host",
+        "config": { "host": "shared-capi-host" },
+        "version": "2.0.0"
+    });
+
+    for (bool wildcardFirst : {false, true})
+    {
+        for (bool closeCreatorFirst : {false, true})
+        {
+            SCOPED_TRACE(wildcardFirst);
+            SCOPED_TRACE(closeCreatorFirst);
+            auto creator = evt_open(wildcardFirst ? wildcardConfig : hostConfig);
+            auto guest = evt_open(wildcardFirst ? hostConfig : guestConfig);
+            ASSERT_NE(creator, 0);
+            ASSERT_NE(guest, 0);
+            ASSERT_NE(creator, guest);
+            auto manager = capi_get_client(creator)->logmanager;
+            ASSERT_EQ(capi_get_client(guest)->logmanager, manager);
+            EXPECT_EQ(evt_open(hostConfig), wildcardFirst ? guest : creator);
+            EXPECT_EQ(evt_open(conflictingConfig), 0);
+            EXPECT_EQ(evt_open(conflictingConfig), 0);
+            EXPECT_EQ(evt_pause(creator), STATUS_SUCCESS);
+
+            const auto first = closeCreatorFirst ? creator : guest;
+            const auto survivor = closeCreatorFirst ? guest : creator;
+            ASSERT_EQ(evt_close(first), STATUS_SUCCESS);
+            EXPECT_EQ(capi_get_client(first), nullptr);
+            ASSERT_EQ(capi_get_client(survivor)->logmanager, manager);
+            EXPECT_STREQ(manager->GetLogConfiguration()[CFG_STR_FACTORY_NAME],
+                         wildcardFirst ? "shared-capi-guest" : "shared-capi-host");
+
+            TestDebugEventListener listener;
+            int accepted = 0;
+            listener.OnLogX = [&](::CsProtocol::Record&) { ++accepted; };
+            manager->AddEventListener(EVT_LOG_EVENT, listener);
+            evt_prop event[] = TELEMETRY_EVENT(
+                _STR(COMMONFIELDS_EVENT_NAME, EVENT_NAME_PURE_C),
+                _STR(COMMONFIELDS_IKEY, TEST_TOKEN)
+            );
+            EXPECT_EQ(evt_log(survivor, event), STATUS_SUCCESS);
+            manager->RemoveEventListener(EVT_LOG_EVENT, listener);
+            EXPECT_EQ(accepted, 1);
+            ASSERT_EQ(evt_close(survivor), STATUS_SUCCESS);
+            EXPECT_EQ(capi_get_client(survivor), nullptr);
+        }
+    }
+}
+
+TEST(APITest, C_API_DuplicateOpenRejectsRetiringManagerAfterFailedClose)
+{
+    const auto directory = "missing-capi-" + PAL::generateUuidString();
+#ifdef _WIN32
+    const auto path = directory + "\\\\cache.db";
+#else
+    const auto path = directory + "/cache.db";
+#endif
+    const auto config = "{\"name\":\"capi-failed-close\",\"maxTeardownUploadTimeInSec\":0,\"cacheFilePath\":\"" + path + "\"}";
+    const auto handle = evt_open(config.c_str());
+    ASSERT_NE(handle, 0);
+    ASSERT_EQ(evt_pause(handle), STATUS_SUCCESS);
+    EXPECT_EQ(evt_open(config.c_str()), handle);
+    evt_prop event[] = TELEMETRY_EVENT(
+        _STR(COMMONFIELDS_EVENT_NAME, EVENT_NAME_PURE_C),
+        _STR(COMMONFIELDS_IKEY, TEST_TOKEN)
+    );
+    ASSERT_EQ(evt_log(handle, event), STATUS_SUCCESS);
+
+    ASSERT_EQ(evt_close(handle), STATUS_EFAIL);
+    auto client = capi_get_client(handle);
+    ASSERT_NE(client, nullptr);
+    EXPECT_EQ(evt_open(config.c_str()), 0);
+    EXPECT_NE(evt_log(handle, event), STATUS_SUCCESS);
+    EXPECT_EQ(client->logmanager->DeleteData(), STATUS_SUCCESS);
+    ASSERT_EQ(evt_close(handle), STATUS_SUCCESS);
+    EXPECT_EQ(capi_get_client(handle), nullptr);
+
+    const auto reopened = evt_open(config.c_str());
+    ASSERT_NE(reopened, 0);
+    EXPECT_EQ(evt_close(reopened), STATUS_SUCCESS);
+}
+
 #if defined(_WIN32)
 TEST(APITest, UTC_Callback_Test)
 {
@@ -1254,18 +1353,17 @@ TEST(APITest, LogManager_BadStoragePath_Test)
     auto& config = LogManager::GetLogConfiguration();
     config[CFG_INT_TRACE_LEVEL_MASK] = 0xFFFFFFFF; // API calls + Global mask for general messages - less SQL
     config[CFG_INT_TRACE_LEVEL_MIN] = ACTTraceLevel_Trace;
-    config[CFG_INT_MAX_TEARDOWN_TIME] = 16;
+    config[CFG_INT_MAX_TEARDOWN_TIME] = 0;
 
+    const std::string missingDirectory = GetTempDirectory() + "invalid-storage-" + PAL::generateUuidString();
     std::vector<std::string> paths =
     {
 #ifdef _WIN32
-        "T:\\invalid\\file\\path",               // This fails - no offline storage
-        u8"C:\\неправильный\\каталог\\utf-8",    // This fails - no offline storage
-        u8"C:\\Проверка-проверка 1 2 3\\файл.db" // This should pass if dir exists
+        missingDirectory + "\\file.db",
+        missingDirectory + u8"\\каталог\\файл.db"
 #else
-        "/invalid/file/path",
-        u8"/неправильный/каталог/utf-8",         // This fails - no offline storage
-        u8"/Проверка-проверка 1 2 3/файл.db"     // This should pass if dir exists
+        missingDirectory + "/file.db",
+        missingDirectory + u8"/каталог/файл.db"
 #endif
     };
 
@@ -1274,13 +1372,22 @@ TEST(APITest, LogManager_BadStoragePath_Test)
         debugListener.storageFailed = false;
         config[CFG_STR_CACHE_FILE_PATH] = path.c_str();
         ILogger *result = LogManager::Initialize(TEST_TOKEN, config);
+        ASSERT_NE(result, nullptr);
         LogManager::AddEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);
-        EXPECT_EQ(true, (result != NULL));
+        LogManager::PauseTransmission();
         result->LogEvent("test");
         LogManager::Flush();
-        LogManager::FlushAndTeardown();
+#if HAVE_EXCEPTIONS
+        EXPECT_THROW(LogManager::FlushAndTeardown(), std::runtime_error);
+#else
+        EXPECT_EQ(LogManager::FlushAndTeardown(), STATUS_EFAIL);
+#endif
+        EXPECT_EQ(LogManager::GetLogger(), nullptr);
+        EXPECT_EQ(LogManager::Initialize(TEST_TOKEN, config), nullptr);
         LogManager::RemoveEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);
         EXPECT_EQ(true, debugListener.storageFailed);
+        EXPECT_EQ(LogManager::DeleteData(), STATUS_SUCCESS);
+        ASSERT_EQ(LogManager::FlushAndTeardown(), STATUS_SUCCESS);
     }
 
 }

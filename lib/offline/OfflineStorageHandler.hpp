@@ -14,9 +14,10 @@
 #include "ILogManager.hpp"
 #include "pal/TaskDispatcher.hpp"
 
-#include <memory>
 #include <atomic>
 #include <list>
+#include <memory>
+#include <mutex>
 #include <string>
 
 #include "KillSwitchManager.hpp"
@@ -33,6 +34,7 @@ namespace MAT_NS_BEGIN {
         virtual ~OfflineStorageHandler() override;
         virtual void Initialize(IOfflineStorageObserver& observer) override;
         virtual void Shutdown() override;
+        bool IsShutdownPending() const;
         virtual void Flush() override;
         virtual bool StoreRecord(StorageRecord const& record) override;
         virtual size_t StoreRecords(std::vector<StorageRecord> & records) override;
@@ -82,9 +84,11 @@ namespace MAT_NS_BEGIN {
         bool isKilled(StorageRecord const& record);
 
         std::mutex                             m_flushLock;
-        bool                                   m_flushPending;
-        PAL::DeferredCallbackHandle            m_flushHandle;
-        PAL::Event                             m_flushComplete;
+        class FlushState;
+        class OperationGuard;
+        class ScheduledFlushTask;
+        class TeardownGuard;
+        std::shared_ptr<FlushState>            m_flushState;
 
         std::shared_ptr<IOfflineStorage>       m_offlineStorageMemory;
         std::shared_ptr<IOfflineStorage>       m_offlineStorageDisk;
@@ -92,7 +96,7 @@ namespace MAT_NS_BEGIN {
         std::atomic<bool>                      m_readFromMemory;
         std::atomic<unsigned>                  m_lastReadCount;
 
-        bool                                   m_shutdownStarted;
+        std::atomic<bool>                      m_shutdownStarted;
         unsigned                               m_memoryDbSize;
         unsigned                               m_memoryDbSizeNotificationLimit;
         unsigned                               m_queryDbSize;
@@ -103,10 +107,14 @@ namespace MAT_NS_BEGIN {
         MATSDK_LOG_DECL_COMPONENT_CLASS();
 
     private:
-        void WaitForFlush();
+        bool BeginTeardown();
+        bool TryShutdown();
+        void ReportIncompleteShutdown();
+        void QueueScheduledFlush();
+        bool FlushImpl();
         bool IsBatchedStorageFlushEnabled();
         void ReportInvalidDiskRecord(StorageRecord const& record);
-        size_t StoreRecordsIndividually(std::vector<StorageRecord>& records);
+        size_t StoreRecordsIndividually(std::vector<StorageRecord>& records, bool& complete);
         size_t ReturnRecordsToMemory(std::vector<StorageRecord> const& records);
 
     };

@@ -15,7 +15,7 @@ class BuildRunnerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.calls = self.root / "calls.txt"
         shutil.copyfile(REPO_ROOT / "build-tests.sh", self.root / "build-tests.sh")
         self.write_script(
@@ -33,7 +33,8 @@ class BuildRunnerTests(unittest.TestCase):
         self.write_script(
             "out/tests/functests/FuncTests",
             'printf "concurrent %s\\n" "$*" >> "$CALLS"\n'
-            'if mkdir "$CASE_ROOT/first-child" 2>/dev/null; then\n'
+            # Use shell noclobber to claim one role without an external mkdir.
+            'if (set -C; : > "$CASE_ROOT/first-child") 2>/dev/null; then\n'
             '  sleep 0.05\n'
             '  echo first-finished >> "$CALLS"\n'
             '  exit "${FIRST_RESULT:-0}"\n'
@@ -65,7 +66,7 @@ class BuildRunnerTests(unittest.TestCase):
         environment.update(variables)
         result = subprocess.run(
             ["sh", str(self.root / "build-tests.sh"), *arguments],
-            cwd=self.temporary.name,
+            cwd=self.root,
             env=environment,
             capture_output=True,
             text=True,
