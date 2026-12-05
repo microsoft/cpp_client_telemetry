@@ -189,3 +189,73 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MATSDK_CURL_PROVIDER_UPPER STREQUAL "F
   set_tests_properties(CurlModuleUnloadStalledDns CurlModuleUnloadAfterSuccessfulTransfer
     PROPERTIES TIMEOUT 20)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MATSDK_CURL_PROVIDER_UPPER STREQUAL "SYSTEM"
+    AND CURL_LIBRARY_RELEASE MATCHES "\\.so")
+  execute_process(
+    COMMAND "${CMAKE_NM}" -D --with-symbol-versions "${CURL_LIBRARY_RELEASE}"
+    RESULT_VARIABLE curlNmResult
+    OUTPUT_VARIABLE curlDynamicSymbols
+    ERROR_QUIET
+  )
+  if(curlNmResult EQUAL 0)
+    string(REGEX MATCH "curl_easy_init@+([^ \t\r\n]+)" curlVersionedSymbol "${curlDynamicSymbols}")
+    set(curlSymbolVersion "${CMAKE_MATCH_1}")
+  endif()
+
+  if(curlSymbolVersion)
+    set(curlShimVersionScript "${CMAKE_CURRENT_BINARY_DIR}/curl-runtime-shim.map")
+    file(WRITE "${curlShimVersionScript}"
+      "${curlSymbolVersion} {\n  global: curl_*;\n  local: *;\n};\n")
+
+    add_library(CurlOptionalSymbolLoadModule MODULE
+      curl-optional-symbol-load-module.cpp
+    )
+    target_include_directories(CurlOptionalSymbolLoadModule PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(CurlOptionalSymbolLoadModule PRIVATE matsdk_test_config mat)
+    set_target_properties(CurlOptionalSymbolLoadModule PROPERTIES PREFIX "")
+
+    add_executable(CurlOptionalSymbolLoadTest
+      curl-optional-symbol-load-test.cpp
+    )
+    target_link_libraries(CurlOptionalSymbolLoadTest PRIVATE "${CMAKE_DL_LIBS}")
+
+    foreach(shim IN ITEMS CurlRuntimeShimMultiWait CurlRuntimeShimNoWait)
+      string(TOLOWER "${shim}" shimDirectoryName)
+      set(shimDirectory "${CMAKE_CURRENT_BINARY_DIR}/${shimDirectoryName}")
+      add_library(${shim} SHARED curl-runtime-shim.cpp)
+      target_link_options(${shim} PRIVATE "LINKER:--version-script=${curlShimVersionScript}")
+      set_target_properties(${shim} PROPERTIES
+        OUTPUT_NAME curl
+        SOVERSION 4
+        LIBRARY_OUTPUT_DIRECTORY "${shimDirectory}"
+      )
+    endforeach()
+    target_compile_definitions(CurlRuntimeShimMultiWait PRIVATE CURL_RUNTIME_SHIM_WITH_MULTI_WAIT)
+
+    add_dependencies(UnitTests
+      CurlOptionalSymbolLoadModule
+      CurlOptionalSymbolLoadTest
+      CurlRuntimeShimMultiWait
+      CurlRuntimeShimNoWait
+    )
+    add_test(NAME CurlOptionalSymbolLoadWithoutPoll
+      COMMAND CurlOptionalSymbolLoadTest
+        $<TARGET_FILE:CurlOptionalSymbolLoadModule>
+        $<TARGET_FILE:CurlRuntimeShimMultiWait>
+        no-poll
+    )
+    add_test(NAME CurlOptionalSymbolLoadWithoutPollOrWait
+      COMMAND CurlOptionalSymbolLoadTest
+        $<TARGET_FILE:CurlOptionalSymbolLoadModule>
+        $<TARGET_FILE:CurlRuntimeShimNoWait>
+        no-wait
+    )
+    set_tests_properties(CurlOptionalSymbolLoadWithoutPoll
+      PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/curlruntimeshimmultiwait")
+    set_tests_properties(CurlOptionalSymbolLoadWithoutPollOrWait
+      PROPERTIES ENVIRONMENT "LD_LIBRARY_PATH=${CMAKE_CURRENT_BINARY_DIR}/curlruntimeshimnowait")
+  else()
+    message(STATUS "Skipping optional-symbol load tests: unable to read the libcurl symbol version")
+  endif()
+endif()
