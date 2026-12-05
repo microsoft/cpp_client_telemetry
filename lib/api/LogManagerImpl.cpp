@@ -741,7 +741,7 @@ namespace MAT_NS_BEGIN
     {
         {
             LOCKGUARD(m_lock);
-            if (!m_alive)
+            if (!CanAcquireLease())
             {
                 return nullptr;
             }
@@ -754,7 +754,7 @@ namespace MAT_NS_BEGIN
         std::string hash = normalizedTenantToken + "/" + normalizedSource;
 
         LOCKGUARD(m_lock);
-        if (!m_alive)
+        if (!CanAcquireLease())
         {
             return nullptr;
         }

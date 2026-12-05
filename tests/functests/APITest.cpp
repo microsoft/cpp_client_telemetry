@@ -980,6 +980,7 @@ TEST(APITest, C_API_DuplicateOpenRejectsRetiringManagerAfterFailedClose)
     auto client = capi_get_client(handle);
     ASSERT_NE(client, nullptr);
     EXPECT_EQ(evt_open(config.c_str()), 0);
+    EXPECT_NE(evt_log(handle, event), STATUS_SUCCESS);
     EXPECT_EQ(client->logmanager->DeleteData(), STATUS_SUCCESS);
     ASSERT_EQ(evt_close(handle), STATUS_SUCCESS);
     EXPECT_EQ(capi_get_client(handle), nullptr);
@@ -1381,6 +1382,8 @@ TEST(APITest, LogManager_BadStoragePath_Test)
 #else
         EXPECT_EQ(LogManager::FlushAndTeardown(), STATUS_EFAIL);
 #endif
+        EXPECT_EQ(LogManager::GetLogger(), nullptr);
+        EXPECT_EQ(LogManager::Initialize(TEST_TOKEN, config), nullptr);
         LogManager::RemoveEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);
         EXPECT_EQ(true, debugListener.storageFailed);
         EXPECT_EQ(LogManager::DeleteData(), STATUS_SUCCESS);
