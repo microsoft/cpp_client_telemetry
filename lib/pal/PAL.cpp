@@ -629,10 +629,10 @@ namespace PAL_NS_BEGIN {
     #define OS_NAME     "Unknown"
 #endif
 
-    const char* PlatformAbstractionLayer::getSdkVersion() const
+    const std::string& PlatformAbstractionLayer::getSdkVersion() const
     {
-        // A literal survives late workers without leaking a string buffer on library unload.
-        return EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR;
+        static const std::string sdkVersion(EVTSDK_VERSION_PREFIX "-" OS_NAME "-C++-" ECS_SUPP "-" BUILD_VERSION_STR);
+        return sdkVersion;
     }
 
     void PlatformAbstractionLayer::initialize(IRuntimeConfig& configuration)

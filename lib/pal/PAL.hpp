@@ -78,7 +78,7 @@ namespace PAL_NS_BEGIN
     public:
         void sleep(unsigned delayMs) const noexcept;
 
-        const char* getSdkVersion() const;
+        const std::string& getSdkVersion() const;
 
         std::string generateUuidString() const;
 
@@ -136,7 +136,7 @@ namespace PAL_NS_BEGIN
     /**
      * Return SDK version in format "<Prefix>-<Platform>-<SKU>-<Projection>-<BuildVersion>".
      */
-    inline const char* getSdkVersion()
+    inline const std::string& getSdkVersion()
     {
         return GetPAL().getSdkVersion();
     }
