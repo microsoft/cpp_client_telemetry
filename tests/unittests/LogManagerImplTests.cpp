@@ -7,6 +7,7 @@
 #include "common/MockIOfflineStorage.hpp"
 #include "LogManagerProvider.hpp"
 #include <future>
+#include <stdexcept>
 
 using namespace testing;
 using namespace MAT;
@@ -115,16 +116,84 @@ TEST(LogManagerImplTests, FailedPerRecordShutdownCanBeRetriedBeforeRelease)
 #else
     manager->FlushAndTeardown();
 #endif
-    ASSERT_EQ(LogManagerProvider::Release(configuration), STATUS_EFAIL);
     ASSERT_FALSE(failedRecord.empty());
     ASSERT_TRUE(Mock::VerifyAndClearExpectations(disk.get()));
 
     EXPECT_CALL(*disk, StoreRecord(Field(&StorageRecord::id, failedRecord)))
         .WillOnce(Return(true));
     EXPECT_CALL(*disk, Shutdown());
-    manager->FlushAndTeardown();
     EXPECT_EQ(LogManagerProvider::Release(configuration), STATUS_SUCCESS);
 }
+
+enum class ReleaseRoute { Exclusive, SharedByConfig, SharedByName };
+
+class LogManagerFinalReleaseTests : public TestWithParam<ReleaseRoute>
+{
+};
+
+TEST_P(LogManagerFinalReleaseTests, FailedFinalFlushPreservesLeaseAndRetriesTheRecord)
+{
+    const auto route = GetParam();
+    const bool shared = route != ReleaseRoute::Exclusive;
+    const std::string name = "final-release-" + std::to_string(static_cast<int>(route));
+    ILogConfiguration configuration;
+    configuration[CFG_STR_FACTORY_NAME] = name.c_str();
+    if (shared)
+    {
+        configuration[CFG_MAP_FACTORY_CONFIG][CFG_STR_FACTORY_HOST] = name.c_str();
+    }
+    configuration[CFG_INT_MAX_TEARDOWN_TIME] = 0;
+    configuration[CFG_INT_RAM_QUEUE_SIZE] = 1024 * 1024;
+    configuration.AddModule(CFG_MODULE_HTTP_CLIENT, std::make_shared<TestHttpClient>());
+    auto disk = std::make_shared<NiceMock<MockIOfflineStorage>>();
+    configuration.AddModule(CFG_MODULE_OFFLINE_STORAGE, disk);
+
+    status_t status;
+    auto manager = LogManagerProvider::CreateLogManager(configuration, status);
+    ASSERT_EQ(status, STATUS_SUCCESS);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->PauseTransmission(), STATUS_SUCCESS);
+    auto logger = manager->GetLogger("test-tenant");
+    ASSERT_NE(logger, nullptr);
+    logger->LogEvent("FinalReleaseRetry");
+
+    ILogConfiguration guest;
+    guest[CFG_STR_FACTORY_NAME] = "final-release-guest";
+    guest[CFG_MAP_FACTORY_CONFIG][CFG_STR_FACTORY_HOST] = name.c_str();
+    EXPECT_CALL(*disk, Shutdown()).Times(0);
+    if (shared)
+    {
+        EXPECT_CALL(*disk, StoreRecord(_)).Times(0);
+        ASSERT_EQ(LogManagerProvider::CreateLogManager(guest, status), manager);
+        ASSERT_EQ(LogManagerProvider::Release(guest), STATUS_SUCCESS);
+        ASSERT_TRUE(Mock::VerifyAndClearExpectations(disk.get()));
+        EXPECT_CALL(*disk, Shutdown()).Times(0);
+    }
+
+    const auto release = [&] {
+        return route == ReleaseRoute::SharedByName ? LogManagerProvider::Release(name.c_str())
+                                                   : LogManagerProvider::Release(configuration);
+    };
+    std::string failedRecord;
+    EXPECT_CALL(*disk, StoreRecord(_)).WillOnce(Invoke([&](const StorageRecord& record) {
+        failedRecord = record.id;
+        EXPECT_EQ(release(), STATUS_EFAIL);
+        EXPECT_EQ(LogManagerProvider::CreateLogManager(shared ? guest : configuration, status), nullptr);
+        EXPECT_EQ(status, STATUS_EFAIL);
+        return false;
+    }));
+    ASSERT_EQ(release(), STATUS_EFAIL);
+    ASSERT_FALSE(failedRecord.empty());
+    ASSERT_TRUE(Mock::VerifyAndClearExpectations(disk.get()));
+
+    EXPECT_CALL(*disk, StoreRecord(Field(&StorageRecord::id, failedRecord))).WillOnce(Return(true));
+    EXPECT_CALL(*disk, Shutdown());
+    EXPECT_EQ(release(), STATUS_SUCCESS);
+    EXPECT_EQ(release(), STATUS_EFAIL);
+}
+
+INSTANTIATE_TEST_SUITE_P(FactoryRoutes, LogManagerFinalReleaseTests,
+    Values(ReleaseRoute::Exclusive, ReleaseRoute::SharedByConfig, ReleaseRoute::SharedByName));
 #endif
 
 TEST(LogManagerImplTests, NotPausedInitially)

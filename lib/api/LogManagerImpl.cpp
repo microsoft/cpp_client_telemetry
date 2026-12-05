@@ -381,7 +381,7 @@ namespace MAT_NS_BEGIN
     {
         MATSDK_TRY
         {
-            FlushAndTeardown();
+            FlushAndTeardownWithStatus();
         }
 #if HAVE_EXCEPTIONS
         MATSDK_CATCH(const std::exception& e)
@@ -412,6 +412,30 @@ namespace MAT_NS_BEGIN
     }
 
     void LogManagerImpl::FlushAndTeardown()
+    {
+        if (!FlushAndTeardownWithStatus())
+        {
+#if HAVE_EXCEPTIONS
+            throw std::runtime_error("Log manager teardown did not complete");
+#endif
+        }
+    }
+
+    bool LogManagerImpl::FlushAndTeardownWithStatus()
+    {
+        if (!BeginTeardown())
+        {
+            return false;
+        }
+        struct ResetOnExit
+        {
+            std::atomic<bool>& pending;
+            ~ResetOnExit() { pending = false; }
+        } reset{m_teardownInProgress};
+        return CompleteTeardown();
+    }
+
+    bool LogManagerImpl::CompleteTeardown()
     {
         PauseActivity();
         WaitPause();
@@ -449,6 +473,12 @@ namespace MAT_NS_BEGIN
 
             if (m_isSystemStarted && m_system)
             {
+#if HAVE_EXCEPTIONS
+                if (m_systemStopFailure)
+                {
+                    std::rethrow_exception(m_systemStopFailure);
+                }
+#endif
                 MATSDK_TRY
                 {
                     if (m_storageShutdownPending)
@@ -465,13 +495,18 @@ namespace MAT_NS_BEGIN
                 MATSDK_CATCH(...)
                 {
                     m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
+                    if (!m_storageShutdownPending)
+                    {
+                        // The system's one-shot stop failed before storage became retryable.
+                        m_systemStopFailure = std::current_exception();
+                    }
                     throw;
                 }
 #endif
                 m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
                 if (m_storageShutdownPending)
                 {
-                    return;
+                    return false;
                 }
                 LOG_TRACE("Telemetry system stopped");
             }
@@ -494,6 +529,7 @@ namespace MAT_NS_BEGIN
             LOG_INFO("Shutdown complete in %lld ms", shutTime);
         }
         m_alive = false;
+        return true;
     }
 
     status_t LogManagerImpl::Flush()

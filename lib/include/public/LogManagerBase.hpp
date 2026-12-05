@@ -252,6 +252,10 @@ namespace MAT_NS_BEGIN
 
                 status_t status = STATUS_SUCCESS;
                 instance = LogManagerProvider::CreateLogManager(currentConfig, status);
+                if (!instance)
+                {
+                    return nullptr;
+                }
                 instance->AttachEventSource(GetDebugEventSource());
                 return instance->GetLogger(currentConfig[CFG_STR_PRIMARY_TOKEN]);
             }

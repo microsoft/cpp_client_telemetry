@@ -12,6 +12,7 @@
 #include "NullObjects.hpp"
 
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -42,6 +43,16 @@ namespace MAT_NS_BEGIN {
         /// Exclusive pool is for hosts that don't want to share resources.
         /// </summary>
         Registry exclusive;
+
+        using RegistryLock = std::unique_lock<std::recursive_mutex>;
+
+        static bool tryDestroy(ILogManager* instance, RegistryLock& lock,
+                               Registry* registry, std::string key);
+
+        bool releaseFrom(Registry& registry, Registry::iterator pool,
+                         const std::string& name, RegistryLock& lock);
+
+        bool releaseShared(const std::string& name, RegistryLock& lock);
 
     protected:
 

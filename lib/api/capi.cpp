@@ -196,7 +196,10 @@ static evt_status_t mat_open_core(
     // Verify that the instance pointer is valid
     if (clients[code].logmanager == nullptr)
     {
-        status = static_cast<status_t>(EFAULT);
+        remove_client(code);
+        ctx->result = static_cast<evt_status_t>(EFAULT);
+        ctx->handle = 0;
+        return EFAULT;
     }
     ctx->result = static_cast<evt_status_t>(status);
     ctx->handle = code;
@@ -368,8 +371,7 @@ static evt_status_t mat_flushAndTeardown(evt_context_t *ctx)
     auto manager = static_cast<LogManagerImpl*>(client->logmanager);
     MATSDK_TRY
     {
-        manager->FlushAndTeardown();
-        ctx->result = manager->HasPendingStorageShutdown() ? STATUS_EFAIL : STATUS_SUCCESS;
+        ctx->result = manager->FlushAndTeardownWithStatus() ? STATUS_SUCCESS : STATUS_EFAIL;
     }
     MATSDK_CATCH(...)
     {

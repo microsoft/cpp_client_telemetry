@@ -20,9 +20,7 @@
 
 namespace MAT_NS_BEGIN
 {
-    // This mutex has to be recursive because we allow both
-    // Destroy and destrutor to lock it. destructor could be
-    // called directly, and Destroy calls destructor.
+    // Leasing may create and register a new manager under the same lock.
     std::recursive_mutex ILogManagerInternal::managers_lock;
     std::set<ILogManager*> ILogManagerInternal::managers;
 
@@ -46,20 +44,50 @@ namespace MAT_NS_BEGIN
     /// <returns></returns>
     status_t LogManagerFactory::Destroy(ILogManager* instance)
     {
-        if (instance == nullptr)
+        RegistryLock lock(ILogManagerInternal::managers_lock);
+        return tryDestroy(instance, lock, nullptr, {}) ? STATUS_SUCCESS : STATUS_EFAIL;
+    }
+
+    bool LogManagerFactory::tryDestroy(ILogManager* instance, RegistryLock& lock,
+                                       Registry* registry, std::string key)
+    {
+        if (!ILogManagerInternal::managers.count(instance))
         {
-            return STATUS_EFAIL;
+            return false;
         }
 
-        LOCKGUARD(ILogManagerInternal::managers_lock);
-        auto it = ILogManagerInternal::managers.find(instance);
-        if (it != std::end(ILogManagerInternal::managers))
+        auto manager = static_cast<LogManagerImpl*>(instance);
+        if (!manager->BeginTeardown())
         {
-            ILogManagerInternal::managers.erase(it);
-            delete instance;
-            return STATUS_SUCCESS;
+            return false;
         }
-        return STATUS_EFAIL;
+
+        // Keep the lease reserved, but allow callbacks to enter the factory.
+        lock.unlock();
+        bool complete = false;
+        MATSDK_TRY
+        {
+            complete = manager->CompleteTeardown();
+        }
+        MATSDK_CATCH(...)
+        {
+            complete = false;
+        }
+        lock.lock();
+        if (!complete)
+        {
+            manager->m_teardownInProgress = false;
+            return false;
+        }
+
+        if (registry)
+        {
+            registry->erase(key);
+        }
+        ILogManagerInternal::managers.erase(instance);
+        lock.unlock();
+        delete instance;
+        return true;
     }
 
     // Move guests from ROOT to the new host home
@@ -115,17 +143,26 @@ namespace MAT_NS_BEGIN
         std::string name;
         std::string host;
         parseConfig(c, name, host);
+        RegistryLock lock(ILogManagerInternal::managers_lock);
+        const auto canLease = [](const Pool& pool) {
+            return !static_cast<LogManagerImpl*>(pool.instance)->m_teardownInProgress;
+        };
 
         // Exclusive mode
         if (host.empty())
         {
             // Exclusive hosts are being kept in their own sandbox: high chairs near the bar.
-            if (!exclusive.count(name))
+            auto pool = exclusive.find(name);
+            if (pool == exclusive.end())
             {
-                exclusive[name] = {{name}, Create(c)};
+                pool = exclusive.emplace(name, Pool{{name}, Create(c)}).first;
+            }
+            else if (!canLease(pool->second))
+            {
+                return nullptr;
             }
             c[CFG_BOOL_HOST_MODE] = true;
-            return exclusive[name].instance;
+            return pool->second.instance;
         }
 
         // Shared mode
@@ -133,9 +170,14 @@ namespace MAT_NS_BEGIN
         {
             // There are some items already. This guest doesn't care
             // where to go, so it goes to the first host's pool.
-            shared[shared.begin()->first].names.insert(name);
+            auto& pool = shared.begin()->second;
+            if (!canLease(pool))
+            {
+                return nullptr;
+            }
+            pool.names.insert(name);
             c[CFG_BOOL_HOST_MODE] = false;
-            return shared[shared.begin()->first].instance;
+            return pool.instance;
         }
 
         if (!shared.count(host))
@@ -145,6 +187,10 @@ namespace MAT_NS_BEGIN
             // irrespective of whether it's a host or guest
             if (shared.count(ANYHOST))
             {
+                if (!canLease(shared.find(ANYHOST)->second))
+                {
+                    return nullptr;
+                }
                 rehome(name, host);
             }
             else
@@ -152,9 +198,12 @@ namespace MAT_NS_BEGIN
                 shared[host] = {{name}, Create(c)};
             }
         }
-        else if (!shared[host].names.count(name))
+        else
         {
-            // Host already exists, so simply add the new item to it
+            if (!canLease(shared[host]))
+            {
+                return nullptr;
+            }
             shared[host].names.insert(name);
         }
 
@@ -172,23 +221,17 @@ namespace MAT_NS_BEGIN
 
     bool LogManagerFactory::release(const std::string& name)
     {
-        for (auto& kv : shared)
+        RegistryLock lock(ILogManagerInternal::managers_lock);
+        return releaseShared(name, lock);
+    }
+
+    bool LogManagerFactory::releaseShared(const std::string& name, RegistryLock& lock)
+    {
+        for (auto pool = shared.begin(); pool != shared.end(); ++pool)
         {
-            const std::string& host = kv.first;
-            if (kv.second.names.count(name))
+            if (pool->second.names.count(name))
             {
-                if (static_cast<LogManagerImpl*>(kv.second.instance)->HasPendingStorageShutdown())
-                {
-                    return false;
-                }
-                kv.second.names.erase(name);
-                if (kv.second.names.empty())
-                {
-                    // Last owner is gone, destroy
-                    Destroy(shared[host].instance);
-                    shared.erase(host);
-                }
-                return true;
+                return releaseFrom(shared, pool, name, lock);
             }
         }
         return false;
@@ -196,43 +239,30 @@ namespace MAT_NS_BEGIN
 
     bool LogManagerFactory::release(const std::string& name, const std::string& host)
     {
+        RegistryLock lock(ILogManagerInternal::managers_lock);
         if (host.empty())
         {
-            if (exclusive.count(name))
-            {
-                auto val = exclusive[name];
-                if (static_cast<LogManagerImpl*>(val.instance)->HasPendingStorageShutdown())
-                {
-                    return false;
-                }
-                // destroy LM
-                Destroy(val.instance);
-                exclusive.erase(name);
-                return true;
-            }
-            return false;
+            auto pool = exclusive.find(name);
+            return pool != exclusive.end() && releaseFrom(exclusive, pool, name, lock);
         }
 
-        if ((shared.find(host) != std::end(shared)) &&
-            (shared[host].names.count(name)))
+        auto pool = shared.find(host);
+        if (pool != shared.end() && pool->second.names.count(name))
         {
-            if (static_cast<LogManagerImpl*>(shared[host].instance)->HasPendingStorageShutdown())
-            {
-                return false;
-            }
-            shared[host].names.erase(name);
-            if (shared[host].names.empty())
-            {
-                // Last owner is gone, destroy LM
-                Destroy(shared[host].instance);
-                shared.erase(host);
-            }
-            return true;
+            return releaseFrom(shared, pool, name, lock);
         }
 
-        // repeat the same action as above, but this time
-        // searching for rehomed guests in all hosts
-        return release(name);
+        return releaseShared(name, lock);
+    }
+
+    bool LogManagerFactory::releaseFrom(Registry& registry, Registry::iterator pool,
+                                        const std::string& name, RegistryLock& lock)
+    {
+        if (pool->second.names.size() == 1)
+        {
+            return tryDestroy(pool->second.instance, lock, &registry, pool->first);
+        }
+        return pool->second.names.erase(name) != 0;
     }
 
     void LogManagerFactory::dump()

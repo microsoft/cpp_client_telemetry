@@ -1178,8 +1178,7 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
     bool stopped = false;
     MATSDK_TRY
     {
-        logManager->FlushAndTeardown();
-        stopped = !static_cast<LogManagerImpl*>(logManager)->HasPendingStorageShutdown();
+        stopped = static_cast<LogManagerImpl*>(logManager)->FlushAndTeardownWithStatus();
     }
     MATSDK_CATCH(...)
     {

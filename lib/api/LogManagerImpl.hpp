@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <set>
 
@@ -158,7 +159,7 @@ namespace MAT_NS_BEGIN
         virtual void Configure() final;
 
         virtual void FlushAndTeardown() final;
-        bool HasPendingStorageShutdown() const noexcept { return m_storageShutdownPending; }
+        bool FlushAndTeardownWithStatus();
 
         virtual status_t Flush() final;
         virtual status_t UploadNow() final;
@@ -339,7 +340,10 @@ namespace MAT_NS_BEGIN
         std::unique_ptr<OfflineStorageHandler> m_offlineStorage;
         std::unique_ptr<LogSessionDataProvider> m_logSessionDataProvider;
         bool m_isSystemStarted{};
-        std::atomic<bool> m_storageShutdownPending{false};
+        bool m_storageShutdownPending{};
+#if HAVE_EXCEPTIONS
+        std::exception_ptr m_systemStopFailure;
+#endif
         std::unique_ptr<ITelemetrySystem> m_system;
 
         bool m_alive;
@@ -363,6 +367,12 @@ namespace MAT_NS_BEGIN
             Paused
         };
         PauseState m_pause_state = PauseState::Active;
+
+       private:
+        friend class LogManagerFactory;
+        bool BeginTeardown() noexcept { return !m_teardownInProgress.exchange(true); }
+        bool CompleteTeardown();
+        std::atomic<bool> m_teardownInProgress{false};
     };
 
 }
