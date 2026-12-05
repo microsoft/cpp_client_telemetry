@@ -51,7 +51,6 @@
 #pragma comment(lib, "Ole32.Lib")   /* CoCreateGuid */
 #include <oacr.h>
 #include <windows.h>
-#include "utils/WindowsUtils.hpp"
 #endif
 
 #if defined(ANDROID) && defined(HAVE_MAT_LOGGING)
@@ -61,40 +60,6 @@
 #include <ctime>
 
 namespace PAL_NS_BEGIN {
-
-#if defined(_WIN32) || defined(_WIN64)
-    namespace
-    {
-        using GetSystemTimeAsFileTimeProc = VOID (WINAPI*)(LPFILETIME);
-
-        GetSystemTimeAsFileTimeProc getPreciseSystemTimeAsFileTime() noexcept
-        {
-            static std::once_flag once;
-            static GetSystemTimeAsFileTimeProc proc = nullptr;
-            std::call_once(once, [] {
-                HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
-                if (kernel32 != nullptr)
-                {
-                    proc = MAT::GetWindowsProcAddress<GetSystemTimeAsFileTimeProc>(
-                        kernel32, "GetSystemTimePreciseAsFileTime");
-                }
-            });
-            return proc;
-        }
-
-        void getSystemTimeAsFileTime(FILETIME& fileTime) noexcept
-        {
-            if (auto preciseProc = getPreciseSystemTimeAsFileTime())
-            {
-                preciseProc(&fileTime);
-            }
-            else
-            {
-                ::GetSystemTimeAsFileTime(&fileTime);
-            }
-        }
-    }
-#endif
 
     PlatformAbstractionLayer& GetPAL() noexcept
     {
@@ -468,7 +433,7 @@ namespace PAL_NS_BEGIN {
     {
 #ifdef _WIN32
         FILETIME fileTime;
-        getSystemTimeAsFileTime(fileTime);
+        ::GetSystemTimePreciseAsFileTime(&fileTime);
         ULARGE_INTEGER now;
         now.LowPart = fileTime.dwLowDateTime;
         now.HighPart = fileTime.dwHighDateTime;
@@ -487,7 +452,7 @@ namespace PAL_NS_BEGIN {
     {
 #ifdef _WIN32
         FILETIME tocks;
-        getSystemTimeAsFileTime(tocks);
+        ::GetSystemTimePreciseAsFileTime(&tocks);
         ULONGLONG ticks = (ULONGLONG(tocks.dwHighDateTime) << 32) | tocks.dwLowDateTime;
         // number of days from beginning to 1601 multiplied by ticks per day
         return ticks + 0x701ce1722770000ULL;
