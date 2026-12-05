@@ -119,9 +119,9 @@ public:
         }
     }
 
-    std::string Url() const
+    std::string Url(const char* hostname) const
     {
-        return "http://localhost:" + std::to_string(m_port) + "/";
+        return "http://" + std::string(hostname) + ":" + std::to_string(m_port) + "/";
     }
 
 private:
@@ -185,15 +185,16 @@ extern "C" int getaddrinfo(
         return EAI_AGAIN;
     }
 
-    const int status = realGetAddrInfo(node, service, hints, result);
-    if (g_gate != nullptr && node != nullptr && std::strcmp(node, "localhost") == 0)
+    if (g_gate != nullptr && node != nullptr && std::strcmp(node, "idle-worker.invalid") == 0)
     {
+        const int status = realGetAddrInfo("127.0.0.1", service, hints, result);
         pthread_mutex_lock(&g_gate->mutex);
         g_gate->resolverReturned = true;
         pthread_cond_broadcast(&g_gate->condition);
         pthread_mutex_unlock(&g_gate->mutex);
+        return status;
     }
-    return status;
+    return realGetAddrInfo(node, service, hints, result);
 }
 
 int main(int argc, char** argv)
@@ -249,7 +250,7 @@ int main(int argc, char** argv)
     void* curlFunctionAddress = getCurlFunctionAddress();
     const bool started = stalledDns
         ? startStalled(&gate)
-        : startSuccessful(&gate, server.Url().c_str());
+        : startSuccessful(&gate, server.Url("idle-worker.invalid").c_str());
     if (!started)
     {
         std::fprintf(stderr, "failed to start HTTP request\n");
@@ -266,7 +267,14 @@ int main(int argc, char** argv)
     }
     if (!stalledDns && !responseSucceeded())
     {
-        std::fprintf(stderr, "localhost request failed\n");
+        std::fprintf(stderr, "DNS-interposed request failed\n");
+        destroyClient();
+        dlclose(module);
+        return 1;
+    }
+    if (!stalledDns && !WaitForFlag(gate, GateFlag::ResolverReturned, 5))
+    {
+        std::fprintf(stderr, "successful request did not use the test resolver\n");
         destroyClient();
         dlclose(module);
         return 1;

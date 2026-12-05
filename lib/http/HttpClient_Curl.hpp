@@ -39,6 +39,12 @@
 #endif
 #include <unistd.h>
 
+#if LIBCURL_VERSION_NUM >= 0x074200 && defined(__GNUC__)
+// Newer headers may be paired with an older runtime libcurl.
+#pragma weak curl_multi_poll
+#pragma weak curl_multi_wait
+#endif
+
 #include "IHttpClient.hpp"
 #include "IBoundedHttpClientCancel.hpp"
 #include "pal/PAL.hpp"
@@ -1079,6 +1085,17 @@ protected:
     CURLcode PerformAbortable()
     {
 #if LIBCURL_VERSION_NUM >= 0x074200 // libcurl 7.66.0: curl_multi_poll
+#if defined(__GNUC__)
+        const auto multiPoll = curl_multi_poll;
+        const auto multiWait = curl_multi_wait;
+        if (multiPoll == nullptr && multiWait == nullptr)
+        {
+            return curl_easy_perform(curl);
+        }
+#else
+        const auto multiPoll = &curl_multi_poll;
+        const auto multiWait = &curl_multi_wait;
+#endif
         CURLM* multi = curl_multi_init();
         if (multi == nullptr)
         {
@@ -1127,7 +1144,10 @@ protected:
                 result = CURLE_ABORTED_BY_CALLBACK;
                 break;
             }
-            if (curl_multi_poll(multi, nullptr, 0, sliceMs, nullptr) != CURLM_OK)
+            const CURLMcode pollResult = multiPoll != nullptr
+                ? multiPoll(multi, nullptr, 0, sliceMs, nullptr)
+                : multiWait(multi, nullptr, 0, sliceMs, nullptr);
+            if (pollResult != CURLM_OK)
             {
                 break;
             }
