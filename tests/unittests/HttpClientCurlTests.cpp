@@ -1305,6 +1305,55 @@ extern "C" int getaddrinfo(const char* node, const char* service, const struct a
 
 // Destroying the client while name resolution is stalled must abort and drain
 // promptly: neither the abort nor curl_easy_cleanup() may wait for the resolver.
+#if defined(__GLIBC__)
+namespace
+{
+void CurlModuleMainImageAnchor()
+{
+}
+
+class CurrentDirectoryGuard
+{
+public:
+    CurrentDirectoryGuard()
+    {
+        char path[4096];
+        if (getcwd(path, sizeof(path)) != nullptr)
+        {
+            m_path = path;
+        }
+    }
+
+    ~CurrentDirectoryGuard()
+    {
+        if (!m_path.empty())
+        {
+            chdir(m_path.c_str());
+        }
+    }
+
+    bool valid() const
+    {
+        return !m_path.empty();
+    }
+
+private:
+    std::string m_path;
+};
+} // namespace
+
+TEST(HttpClientCurlModuleTests, IdentifiesMainExecutableAfterWorkingDirectoryChanges)
+{
+    CurrentDirectoryGuard currentDirectory;
+    ASSERT_TRUE(currentDirectory.valid());
+    ASSERT_EQ(chdir("/"), 0);
+
+    Dl_info mainInfo {};
+    ASSERT_NE(dladdr(reinterpret_cast<const void*>(&CurlModuleMainImageAnchor), &mainInfo), 0);
+    EXPECT_TRUE(CurlModuleIsMainExecutable(mainInfo.dli_fbase));
+}
+#endif
+
 class NoProxyRecordingCallback : public RecordingCallback
 {
 public:

@@ -163,3 +163,29 @@ endif()
 add_test(NAME UnitTests COMMAND UnitTests
   "--gtest_output=xml:${PROJECT_BINARY_DIR}/test-reports/UnitTests.xml")
 set_tests_properties(UnitTests PROPERTIES WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MATSDK_CURL_PROVIDER_UPPER STREQUAL "FETCH")
+  find_package(Threads REQUIRED)
+
+  add_library(CurlModuleUnloadModule MODULE
+    curl-module-unload-module.cpp
+  )
+  target_include_directories(CurlModuleUnloadModule PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(CurlModuleUnloadModule PRIVATE matsdk_test_config mat)
+  set_target_properties(CurlModuleUnloadModule PROPERTIES PREFIX "")
+
+  add_executable(CurlModuleUnloadTest
+    curl-module-unload-test.cpp
+  )
+  target_include_directories(CurlModuleUnloadTest PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(CurlModuleUnloadTest PRIVATE matsdk_test_config Threads::Threads ${CMAKE_DL_LIBS})
+  set_target_properties(CurlModuleUnloadTest PROPERTIES ENABLE_EXPORTS ON)
+
+  add_dependencies(UnitTests CurlModuleUnloadModule CurlModuleUnloadTest)
+  add_test(NAME CurlModuleUnloadStalledDns
+    COMMAND CurlModuleUnloadTest $<TARGET_FILE:CurlModuleUnloadModule> stalled-dns)
+  add_test(NAME CurlModuleUnloadAfterSuccessfulTransfer
+    COMMAND CurlModuleUnloadTest $<TARGET_FILE:CurlModuleUnloadModule> successful-transfer)
+  set_tests_properties(CurlModuleUnloadStalledDns CurlModuleUnloadAfterSuccessfulTransfer
+    PROPERTIES TIMEOUT 20)
+endif()

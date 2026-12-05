@@ -34,7 +34,9 @@
 #include <curl/curl.h>
 
 #include <dlfcn.h>
-#include <sys/stat.h>
+#if defined(__GLIBC__)
+#include <link.h>
+#endif
 #include <unistd.h>
 
 #include "IHttpClient.hpp"
@@ -104,6 +106,28 @@ inline CurlModulePinState& GetCurlModulePinState() noexcept
     return state;
 }
 
+#if defined(__GLIBC__)
+inline bool CurlModuleIsMainExecutable(void* moduleBase) noexcept
+{
+    void* mainHandle = dlopen(nullptr, RTLD_LAZY);
+    if (mainHandle == nullptr)
+    {
+        return false;
+    }
+
+    link_map* mainModule = nullptr;
+    Dl_info mainInfo {};
+    const bool isMainExecutable =
+        dlinfo(mainHandle, RTLD_DI_LINKMAP, &mainModule) == 0 &&
+        mainModule != nullptr &&
+        mainModule->l_ld != nullptr &&
+        dladdr(reinterpret_cast<const void*>(mainModule->l_ld), &mainInfo) != 0 &&
+        mainInfo.dli_fbase == moduleBase;
+    dlclose(mainHandle);
+    return isMainExecutable;
+}
+#endif
+
 /**
  * Keep the module that contains libcurl mapped for the rest of the process
  * before enabling quick-exit cleanup.
@@ -126,16 +150,13 @@ inline bool PinCurlModuleForQuickExit() noexcept
         {
             return;
         }
-        struct stat moduleInfo {};
-        struct stat executableInfo {};
-        if (stat(info.dli_fname, &moduleInfo) == 0 &&
-            stat("/proc/self/exe", &executableInfo) == 0 &&
-            moduleInfo.st_dev == executableInfo.st_dev &&
-            moduleInfo.st_ino == executableInfo.st_ino)
+#if defined(__GLIBC__)
+        if (CurlModuleIsMainExecutable(info.dli_fbase))
         {
             state.pinned.store(true, std::memory_order_release);
             return;
         }
+#endif
         // The handle is deliberately never closed; RTLD_NODELETE pins the module.
         if (dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE) != nullptr)
         {
