@@ -29,10 +29,12 @@ namespace MAT_NS_BEGIN
     /// </summary>
     /// <param name="configuration">The configuration.</param>
     /// <returns>ILogManager instance</returns>
-    ILogManager* LogManagerFactory::Create(ILogConfiguration& configuration)
+    ILogManager* LogManagerFactory::Create(ILogConfiguration& configuration,
+                                           const std::shared_ptr<ILogConfiguration>& owner)
     {
         LOCKGUARD(ILogManagerInternal::managers_lock);
         auto logManager = std::make_unique<LogManagerImpl>(configuration);
+        logManager->m_logConfigurationOwner = owner;
         ILogManagerInternal::managers.emplace(logManager.get());
         return logManager.release();
     }
@@ -76,7 +78,7 @@ namespace MAT_NS_BEGIN
         lock.lock();
         if (!complete)
         {
-            manager->m_teardownInProgress = false;
+            manager->EndTeardown();
             return false;
         }
 
@@ -138,14 +140,23 @@ namespace MAT_NS_BEGIN
         }
     }
 
-    ILogManager* LogManagerFactory::lease(ILogConfiguration& c)
+    ILogManager* LogManagerFactory::GetOwned(const std::shared_ptr<ILogConfiguration>& configuration, status_t& status)
+    {
+        auto manager = instance().lease(*configuration, configuration);
+        status = manager ? STATUS_SUCCESS : STATUS_EFAIL;
+        return manager;
+    }
+
+    ILogManager* LogManagerFactory::lease(ILogConfiguration& c, const std::shared_ptr<ILogConfiguration>& owner)
     {
         std::string name;
         std::string host;
         parseConfig(c, name, host);
         RegistryLock lock(ILogManagerInternal::managers_lock);
-        const auto canLease = [](const Pool& pool) {
-            return !static_cast<LogManagerImpl*>(pool.instance)->m_teardownInProgress;
+        const auto canLease = [&](const Pool& pool) {
+            // Each distinct C API handle must have its own lease.
+            return static_cast<LogManagerImpl*>(pool.instance)->CanAcquireLease() &&
+                   (!owner || !pool.names.count(name));
         };
 
         // Exclusive mode
@@ -155,7 +166,7 @@ namespace MAT_NS_BEGIN
             auto pool = exclusive.find(name);
             if (pool == exclusive.end())
             {
-                pool = exclusive.emplace(name, Pool{{name}, Create(c)}).first;
+                pool = exclusive.emplace(name, Pool{{name}, Create(c, owner)}).first;
             }
             else if (!canLease(pool->second))
             {
@@ -195,7 +206,7 @@ namespace MAT_NS_BEGIN
             }
             else
             {
-                shared[host] = {{name}, Create(c)};
+                shared[host] = {{name}, Create(c, owner)};
             }
         }
         else

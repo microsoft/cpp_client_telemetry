@@ -12,6 +12,7 @@
 #include "NullObjects.hpp"
 
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -62,7 +63,8 @@ namespace MAT_NS_BEGIN {
 
         const ILogManager* find(const std::string& name);
 
-        ILogManager* lease(ILogConfiguration& configuration);
+        ILogManager* lease(ILogConfiguration& configuration,
+                           const std::shared_ptr<ILogConfiguration>& owner = {});
 
         bool release(const std::string& name, const std::string& host);
 
@@ -99,7 +101,8 @@ namespace MAT_NS_BEGIN {
         /// </summary>
         /// <param name="configuration">Configuration settings to apply to the telemetry logging system.</param>
         /// <returns>An ILogManager telemetry logging system instance created with the specified configuration and HTTP Client.</returns>
-        static ILogManager* Create(ILogConfiguration& configuration);
+        static ILogManager* Create(ILogConfiguration& configuration,
+                                   const std::shared_ptr<ILogConfiguration>& owner = {});
 
         /// <summary>
         /// Destroys a ILogManager instance
@@ -135,6 +138,8 @@ namespace MAT_NS_BEGIN {
                 STATUS_EFAIL;
             return result;
         }
+
+        static ILogManager* GetOwned(const std::shared_ptr<ILogConfiguration>& configuration, status_t& status);
 
         static status_t Release(const char* module)
         {

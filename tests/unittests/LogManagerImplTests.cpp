@@ -184,6 +184,8 @@ TEST_P(LogManagerFinalReleaseTests, FailedFinalFlushPreservesLeaseAndRetriesTheR
     }));
     ASSERT_EQ(release(), STATUS_EFAIL);
     ASSERT_FALSE(failedRecord.empty());
+    EXPECT_EQ(LogManagerProvider::CreateLogManager(shared ? guest : configuration, status), nullptr);
+    EXPECT_EQ(status, STATUS_EFAIL);
     ASSERT_TRUE(Mock::VerifyAndClearExpectations(disk.get()));
 
     EXPECT_CALL(*disk, StoreRecord(Field(&StorageRecord::id, failedRecord))).WillOnce(Return(true));

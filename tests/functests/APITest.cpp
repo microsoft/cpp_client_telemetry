@@ -892,6 +892,71 @@ TEST(APITest, C_API_Test)
 }
 
 #ifdef HAVE_MAT_JSONHPP
+TEST(APITest, C_API_SharedClientsReleaseTheirOwnLeases)
+{
+    const char* hostConfig = JSON_CONFIG({
+        "name": "shared-capi-host",
+        "config": { "host": "shared-capi-host" },
+        "maxTeardownUploadTimeInSec": 0
+    });
+    const char* guestConfig = JSON_CONFIG({
+        "name": "shared-capi-guest",
+        "config": { "host": "shared-capi-host" }
+    });
+    const char* wildcardConfig = JSON_CONFIG({
+        "name": "shared-capi-guest",
+        "config": { "host": "*" },
+        "maxTeardownUploadTimeInSec": 0
+    });
+    const char* conflictingConfig = JSON_CONFIG({
+        "name": "shared-capi-host",
+        "config": { "host": "shared-capi-host" },
+        "version": "2.0.0"
+    });
+
+    for (bool wildcardFirst : {false, true})
+    {
+        for (bool closeCreatorFirst : {false, true})
+        {
+            SCOPED_TRACE(wildcardFirst);
+            SCOPED_TRACE(closeCreatorFirst);
+            auto creator = evt_open(wildcardFirst ? wildcardConfig : hostConfig);
+            auto guest = evt_open(wildcardFirst ? hostConfig : guestConfig);
+            ASSERT_NE(creator, 0);
+            ASSERT_NE(guest, 0);
+            ASSERT_NE(creator, guest);
+            auto manager = capi_get_client(creator)->logmanager;
+            ASSERT_EQ(capi_get_client(guest)->logmanager, manager);
+            EXPECT_EQ(evt_open(hostConfig), wildcardFirst ? guest : creator);
+            EXPECT_EQ(evt_open(conflictingConfig), 0);
+            EXPECT_EQ(evt_open(conflictingConfig), 0);
+            EXPECT_EQ(evt_pause(creator), STATUS_SUCCESS);
+
+            const auto first = closeCreatorFirst ? creator : guest;
+            const auto survivor = closeCreatorFirst ? guest : creator;
+            ASSERT_EQ(evt_close(first), STATUS_SUCCESS);
+            EXPECT_EQ(capi_get_client(first), nullptr);
+            ASSERT_EQ(capi_get_client(survivor)->logmanager, manager);
+            EXPECT_STREQ(manager->GetLogConfiguration()[CFG_STR_FACTORY_NAME],
+                         wildcardFirst ? "shared-capi-guest" : "shared-capi-host");
+
+            TestDebugEventListener listener;
+            int accepted = 0;
+            listener.OnLogX = [&](::CsProtocol::Record&) { ++accepted; };
+            manager->AddEventListener(EVT_LOG_EVENT, listener);
+            evt_prop event[] = TELEMETRY_EVENT(
+                _STR(COMMONFIELDS_EVENT_NAME, EVENT_NAME_PURE_C),
+                _STR(COMMONFIELDS_IKEY, TEST_TOKEN)
+            );
+            EXPECT_EQ(evt_log(survivor, event), STATUS_SUCCESS);
+            manager->RemoveEventListener(EVT_LOG_EVENT, listener);
+            EXPECT_EQ(accepted, 1);
+            ASSERT_EQ(evt_close(survivor), STATUS_SUCCESS);
+            EXPECT_EQ(capi_get_client(survivor), nullptr);
+        }
+    }
+}
+
 #if defined(_WIN32)
 TEST(APITest, UTC_Callback_Test)
 {

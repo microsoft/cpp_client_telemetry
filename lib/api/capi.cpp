@@ -8,6 +8,7 @@
 #if !defined (ANDROID) || defined(ENABLE_CAPI_HTTP_CLIENT)
 #include "http/HttpClient_CAPI.hpp"
 #endif
+#include "LogManagerFactory.hpp"
 #include "LogManagerImpl.hpp"
 #include "LogManagerProvider.hpp"
 #include "mat.h"
@@ -27,7 +28,14 @@ static const char * libSemver = TELEMETRY_EVENTS_VERSION;
 using namespace MAT;
 
 static std::mutex mtx;
-static std::map<evt_handle_t, capi_client> clients;
+static std::map<evt_handle_t, std::shared_ptr<capi_client>> clients;
+
+static std::shared_ptr<capi_client> find_open_client(evt_handle_t handle)
+{
+    LOCKGUARD(mtx);
+    const auto it = clients.find(handle);
+    return (it != clients.end() && it->second->logmanager) ? it->second : nullptr;
+}
 
 /// <summary>
 /// Convert from C API handle to internal C API client struct.
@@ -42,9 +50,7 @@ static std::map<evt_handle_t, capi_client> clients;
 /// </summary>
 capi_client * MAT::capi_get_client(evt_handle_t handle)
 {
-    LOCKGUARD(mtx);
-    const auto it = clients.find(handle);
-    return (it != clients.cend()) ? &(it->second) : nullptr;
+    return find_open_client(handle).get();
 }
 
 /// <summary>
@@ -52,8 +58,16 @@ capi_client * MAT::capi_get_client(evt_handle_t handle)
 /// </summary>
 static void remove_client(evt_handle_t handle)
 {
-    LOCKGUARD(mtx);
-    clients.erase(handle);
+    std::shared_ptr<capi_client> client;
+    {
+        LOCKGUARD(mtx);
+        const auto it = clients.find(handle);
+        if (it != clients.end())
+        {
+            client = std::move(it->second);
+            clients.erase(it);
+        }
+    }
 }
 
 #define VERIFY_CLIENT_HANDLE(client, ctx)                       \
@@ -61,8 +75,8 @@ static void remove_client(evt_handle_t handle)
     {                                                           \
         return EFAULT; /* bad address */                        \
     };                                                          \
-    auto client = MAT::capi_get_client(ctx->handle);            \
-    if ((client == nullptr) || (client->logmanager == nullptr)) \
+    auto client = find_open_client(ctx->handle);                 \
+    if (!client)                                                \
     {                                                           \
         return ENOENT;                                          \
     };
@@ -87,123 +101,91 @@ static evt_status_t mat_open_core(
     }
 
     evt_handle_t code = static_cast<evt_handle_t>(hashCode(config));
-    bool isHashFound = false;
-    // Find the next available spare hashcode
-    do
+    bool reserved = false;
+    MATSDK_TRY
     {
-        const auto client = MAT::capi_get_client(code);
-        if (client != nullptr)
+        auto client = std::make_shared<capi_client>();
+        client->ctx_data = config;
         {
-            if (client->ctx_data == config)
+            LOCKGUARD(mtx);
+            for (;; ++code)
             {
-                // Guest instance with the same config is already open.
-                // Return its handle so the caller still gets a usable handle
-                // (rather than leaving ctx->handle uninitialized), and set
-                // ctx->result to match the returned status like the other paths.
-                ctx->handle = code;
-                ctx->result = static_cast<evt_status_t>(EALREADY);
-                return EALREADY;
-            }
-            // hash code is assigned to another client, increment and retry
-            // with the next empty slot
-            code++;
-            continue;
-        };
-        isHashFound = true;
-    } while (!isHashFound);
-
-    // JSON configuration must start with {
-    if (config[0] == '{')
-    {
-        // Create new configuration object from JSON
-        clients[code].config = MAT::FromJSON(config);
-    }
-    else
-    {
-        // Assume that the config string is a token, not JSON.
-        // That approach allows to consume the lightweght C API without JSON parser compiled in.
-        std::string moduleName = "CAPI-Client-";
-        moduleName += std::to_string(code);
-        clients[code].config =
-        {
-            { CFG_STR_FACTORY_NAME, moduleName },
-            { "version", "1.0.0" },
-            { CFG_MAP_FACTORY_CONFIG,
+                const auto existing = clients.find(code);
+                if (existing == clients.end())
                 {
-                    { CFG_STR_FACTORY_HOST, "*" },
-                    { CFG_STR_CONTEXT_SCOPE, CONTEXT_SCOPE_NONE }
+                    clients.emplace(code, client);
+                    reserved = true;
+                    break;
                 }
-            },
-            { CFG_STR_PRIMARY_TOKEN, config }
-        };
-    }
+                if (existing->second->ctx_data == config)
+                {
+                    const bool open = existing->second->logmanager != nullptr;
+                    ctx->handle = open ? code : 0;
+                    ctx->result = static_cast<evt_status_t>(open ? EALREADY : EFAULT);
+                    return ctx->result;
+                }
+            }
+        }
 
-    // Remember the original config string. Needed to avoid hash code collisions
-    clients[code].ctx_data = config;
+        if (config[0] == '{')
+        {
+            client->config = MAT::FromJSON(config);
+        }
+        else
+        {
+            std::string moduleName = "CAPI-Client-" + std::to_string(code);
+            client->config =
+            {
+                { CFG_STR_FACTORY_NAME, moduleName },
+                { "version", "1.0.0" },
+                { CFG_MAP_FACTORY_CONFIG,
+                    {
+                        { CFG_STR_FACTORY_HOST, "*" },
+                        { CFG_STR_CONTEXT_SCOPE, CONTEXT_SCOPE_NONE }
+                    }
+                },
+                { CFG_STR_PRIMARY_TOKEN, config }
+            };
+        }
 
 #if !defined (ANDROID) || defined(ENABLE_CAPI_HTTP_CLIENT)
-    // Create custom HttpClient
-    if (httpSendFn != nullptr && httpCancelFn != nullptr)
-    {
-#if HAVE_EXCEPTIONS
-        try
-#endif
+        if (httpSendFn != nullptr && httpCancelFn != nullptr)
         {
             auto http = std::make_shared<HttpClient_CAPI>(httpSendFn, httpCancelFn);
-            clients[code].http = http;
-            clients[code].config.AddModule(CFG_MODULE_HTTP_CLIENT, http);
+            client->http = http;
+            client->config.AddModule(CFG_MODULE_HTTP_CLIENT, http);
         }
-#if HAVE_EXCEPTIONS
-        catch (...)
+#endif
+        if (taskDispatcherQueueFn != nullptr && taskDispatcherCancelFn != nullptr && taskDispatcherJoinFn != nullptr)
         {
-            // Roll back the partially-populated client so a later open with the
-            // same config does not find stale half-initialized state.
-            remove_client(code);
-            ctx->result = static_cast<evt_status_t>(EFAULT);
-            ctx->handle = 0;
-            return EFAULT;
+            auto taskDispatcher = std::make_shared<PAL::TaskDispatcher_CAPI>(
+                taskDispatcherQueueFn, taskDispatcherCancelFn, taskDispatcherJoinFn);
+            client->taskDispatcher = taskDispatcher;
+            client->config.AddModule(CFG_MODULE_TASK_DISPATCHER, taskDispatcher);
         }
-#endif
+
+        // The creator can close before another client using its manager.
+        status_t status = STATUS_EFAIL;
+        auto manager = LogManagerFactory::GetOwned(std::shared_ptr<ILogConfiguration>(client, &client->config), status);
+        if (manager)
+        {
+            LOCKGUARD(mtx);
+            client->logmanager = manager;
+            ctx->result = static_cast<evt_status_t>(status);
+            ctx->handle = code;
+            return ctx->result;
+        }
     }
-#endif
-    // Create custom worker thread
-    if (taskDispatcherQueueFn != nullptr && taskDispatcherCancelFn != nullptr && taskDispatcherJoinFn != nullptr)
+    MATSDK_CATCH(...)
     {
-#if HAVE_EXCEPTIONS
-        try
-#endif
-        {
-            auto taskDispatcher = std::make_shared<PAL::TaskDispatcher_CAPI>(taskDispatcherQueueFn, taskDispatcherCancelFn, taskDispatcherJoinFn);
-            clients[code].taskDispatcher = taskDispatcher;
-            clients[code].config.AddModule(CFG_MODULE_TASK_DISPATCHER, taskDispatcher);
-        }
-#if HAVE_EXCEPTIONS
-        catch (...)
-        {
-            // Roll back the partially-populated client so a later open with the
-            // same config does not find stale half-initialized state.
-            remove_client(code);
-            ctx->result = static_cast<evt_status_t>(EFAULT);
-            ctx->handle = 0;
-            return EFAULT;
-        }
-#endif
     }
-
-    status_t status = static_cast<status_t>(EFAULT);
-    clients[code].logmanager = LogManagerProvider::CreateLogManager(clients[code].config, status);
-
-    // Verify that the instance pointer is valid
-    if (clients[code].logmanager == nullptr)
+    if (reserved)
     {
         remove_client(code);
-        ctx->result = static_cast<evt_status_t>(EFAULT);
-        ctx->handle = 0;
-        return EFAULT;
     }
-    ctx->result = static_cast<evt_status_t>(status);
-    ctx->handle = code;
-    return ctx->result;
+    ctx->result = static_cast<evt_status_t>(EFAULT);
+    ctx->handle = 0;
+    return EFAULT;
 }
 
 static evt_status_t mat_open(evt_context_t *ctx)
@@ -319,7 +301,7 @@ static evt_status_t mat_log(evt_context_t *ctx)
 static evt_status_t mat_close(evt_context_t *ctx)
 {
     VERIFY_CLIENT_HANDLE(client, ctx);
-    const auto result = static_cast<evt_status_t>(LogManagerProvider::Release(client->logmanager->GetLogConfiguration()));
+    const auto result = static_cast<evt_status_t>(LogManagerProvider::Release(client->config));
     if (result != STATUS_SUCCESS)
     {
         ctx->result = result;

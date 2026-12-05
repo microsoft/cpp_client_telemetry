@@ -321,6 +321,7 @@ namespace MAT_NS_BEGIN
         MATSDK_LOG_DECL_COMPONENT_CLASS();
 
         static DeadLoggers s_deadLoggers;
+        std::shared_ptr<ILogConfiguration> m_logConfigurationOwner;
         std::recursive_mutex m_lock;
         LoggerMap m_loggers;
         ContextFieldsProvider m_context;
@@ -370,9 +371,12 @@ namespace MAT_NS_BEGIN
 
        private:
         friend class LogManagerFactory;
-        bool BeginTeardown() noexcept { return !m_teardownInProgress.exchange(true); }
+        enum class TeardownState { Open, InProgress, Retiring };
+        bool BeginTeardown() noexcept { return m_teardownState.exchange(TeardownState::InProgress) != TeardownState::InProgress; }
+        void EndTeardown() noexcept { m_teardownState = TeardownState::Retiring; }
+        bool CanAcquireLease() const noexcept { return m_teardownState == TeardownState::Open; }
         bool CompleteTeardown();
-        std::atomic<bool> m_teardownInProgress{false};
+        std::atomic<TeardownState> m_teardownState{TeardownState::Open};
     };
 
 }

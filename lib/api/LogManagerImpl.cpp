@@ -429,9 +429,9 @@ namespace MAT_NS_BEGIN
         }
         struct ResetOnExit
         {
-            std::atomic<bool>& pending;
-            ~ResetOnExit() { pending = false; }
-        } reset{m_teardownInProgress};
+            LogManagerImpl& manager;
+            ~ResetOnExit() { manager.EndTeardown(); }
+        } reset{*this};
         return CompleteTeardown();
     }
 
