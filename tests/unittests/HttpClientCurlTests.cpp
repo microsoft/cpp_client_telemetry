@@ -1349,6 +1349,17 @@ TEST(HttpClientCurlDnsStallTests, DestroyingClientDuringStalledResolutionDoesNot
     EXPECT_LT(elapsed.count(), 3000) << "client teardown waited on the stalled resolver";
     EXPECT_EQ(callback.responses(), 1u);
     EXPECT_EQ(callback.responsesWithResult(HttpResult_Aborted), 1u);
+
+    // The abandoned resolver returns into libcurl, so its module must stay
+    // mapped. A libcurl inside the test executable is never unloaded anyway.
+    Dl_info curlModule {};
+    Dl_info testModule {};
+    ASSERT_NE(dladdr(reinterpret_cast<const void*>(&curl_easy_init), &curlModule), 0);
+    ASSERT_NE(dladdr(reinterpret_cast<const void*>(&GetDnsStall), &testModule), 0);
+    if (curlModule.dli_fbase != testModule.dli_fbase)
+    {
+        EXPECT_TRUE(GetCurlModulePinState().pinned.load()) << curlModule.dli_fname << " was not pinned";
+    }
 }
 
 #endif // __linux__

@@ -33,6 +33,7 @@
 #include <poll.h>
 #include <curl/curl.h>
 
+#include <dlfcn.h>
 #include <unistd.h>
 
 #include "IHttpClient.hpp"
@@ -88,6 +89,49 @@ inline CURLcode EnsureCurlGlobalInit() noexcept
 {
     static const CURLcode initResult = curl_global_init(CURL_GLOBAL_ALL);
     return initResult;
+}
+
+struct CurlModulePinState
+{
+    std::once_flag once;
+    std::atomic<bool> pinned { false };
+};
+
+inline CurlModulePinState& GetCurlModulePinState() noexcept
+{
+    static CurlModulePinState state;
+    return state;
+}
+
+/**
+ * Keep the module that contains libcurl mapped for the rest of the process.
+ *
+ * CURLOPT_QUICK_EXIT lets teardown abandon a resolver thread that is still
+ * blocked in getaddrinfo(). That thread later returns into libcurl's code, so
+ * unloading the module first (a shared libcurl losing its last reference, or a
+ * library that links libcurl statically) would crash. Pinning happens once,
+ * only after such an abandonment, so hosts that never stall can still unload
+ * the module. Best effort: a module that cannot be pinned (for example the
+ * main executable, which is never unloaded) is left as is.
+ */
+inline bool PinCurlModuleForAbandonedResolver() noexcept
+{
+    CurlModulePinState& state = GetCurlModulePinState();
+#if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
+    std::call_once(state.once, [&state]() {
+        Dl_info info {};
+        if (dladdr(reinterpret_cast<const void*>(&curl_easy_init), &info) == 0 || info.dli_fname == nullptr)
+        {
+            return;
+        }
+        // The handle is deliberately never closed; RTLD_NODELETE pins the module.
+        if (dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE) != nullptr)
+        {
+            state.pinned.store(true, std::memory_order_release);
+        }
+    });
+#endif
+    return state.pinned.load(std::memory_order_acquire);
 }
 
 // Private per-client shared state. Defined in HttpClient_Curl.cpp: it owns the
@@ -353,8 +397,8 @@ public:
         // joins a resolver thread that can stay blocked in getaddrinfo() for the
         // system DNS timeout when the collector is unreachable, stalling host
         // process exit. Best effort: an older runtime libcurl rejects it.
-        // Trade-off: a resolver thread abandoned this way runs until
-        // getaddrinfo() returns, and must not outlive an unloaded libcurl.
+        // A resolver thread abandoned this way runs until getaddrinfo()
+        // returns; PerformAbortable() pins libcurl's module when that happens.
         (void)curl_easy_setopt(curl, MATSDK_CURLOPT_QUICK_EXIT, 1L);
 
         // Headers are copied into m_headersChunk during construction and the
@@ -983,6 +1027,21 @@ protected:
     }
 
     /**
+     * Whether teardown may leave a resolver thread blocked in getaddrinfo():
+     * the transfer was cut short before name resolution finished.
+     */
+    bool ResolverMayBeAbandoned(CURLcode result) const noexcept
+    {
+        if (result != CURLE_ABORTED_BY_CALLBACK && result != CURLE_OPERATION_TIMEDOUT)
+        {
+            return false;
+        }
+        double nameLookupSeconds = 0.0;
+        return curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME, &nameLookupSeconds) != CURLE_OK ||
+               nameLookupSeconds <= 0.0;
+    }
+
+    /**
      * Run the transfer on a private multi handle so cancellation is observed
      * within one poll slice. curl_easy_perform() does not invoke the progress
      * callback while a name is resolving, so an abort during a stalled DNS
@@ -1037,6 +1096,10 @@ protected:
             }
         }
 
+        if (ResolverMayBeAbandoned(result) && !PinCurlModuleForAbandonedResolver())
+        {
+            LOG_WARN("Could not pin libcurl's module; it must not be unloaded while a DNS lookup is pending");
+        }
         curl_multi_remove_handle(multi, curl);
         curl_multi_cleanup(multi);
         return result;
