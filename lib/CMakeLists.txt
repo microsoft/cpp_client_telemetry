@@ -376,7 +376,7 @@ else()
   message(STATUS "Building static SDK library")
   add_library(mat STATIC ${SRCS})
 endif()
-if(APPLE AND MATSDK_BUILD_APPLE_HTTP)
+if(APPLE AND PAL_IMPLEMENTATION STREQUAL "CPP11" AND (MATSDK_BUILD_APPLE_HTTP OR MATSDK_PLATFORM_IOS))
   # Objective-C class names are process-global, even with hidden symbol visibility.
   target_compile_definitions(mat PRIVATE
     "MATStreamingSessionDelegate=${MATSDK_APPLE_HTTP_DELEGATE_CLASS}")

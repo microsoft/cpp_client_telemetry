@@ -122,6 +122,7 @@ namespace MAT_NS_BEGIN {
         MATSDK_LOG_DECL_COMPONENT_CLASS();
 
     private:
+        bool ResizeDb(bool& madeProgress);
         size_t GetRecordCountUnsafe(EventLatency latency) const;
 
         // Validate a record's required fields; reports OnStorageFailed on rejection.

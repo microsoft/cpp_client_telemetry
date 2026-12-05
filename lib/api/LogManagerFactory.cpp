@@ -177,6 +177,10 @@ namespace MAT_NS_BEGIN
             const std::string& host = kv.first;
             if (kv.second.names.count(name))
             {
+                if (static_cast<LogManagerImpl*>(kv.second.instance)->HasPendingStorageShutdown())
+                {
+                    return false;
+                }
                 kv.second.names.erase(name);
                 if (kv.second.names.empty())
                 {
@@ -197,6 +201,10 @@ namespace MAT_NS_BEGIN
             if (exclusive.count(name))
             {
                 auto val = exclusive[name];
+                if (static_cast<LogManagerImpl*>(val.instance)->HasPendingStorageShutdown())
+                {
+                    return false;
+                }
                 // destroy LM
                 Destroy(val.instance);
                 exclusive.erase(name);
@@ -208,6 +216,10 @@ namespace MAT_NS_BEGIN
         if ((shared.find(host) != std::end(shared)) &&
             (shared[host].names.count(name)))
         {
+            if (static_cast<LogManagerImpl*>(shared[host].instance)->HasPendingStorageShutdown())
+            {
+                return false;
+            }
             shared[host].names.erase(name);
             if (shared[host].names.empty())
             {

@@ -449,7 +449,30 @@ namespace MAT_NS_BEGIN
 
             if (m_isSystemStarted && m_system)
             {
-                m_system->stop();
+                MATSDK_TRY
+                {
+                    if (m_storageShutdownPending)
+                    {
+                        // The telemetry system already drained and stopped its upload pipeline.
+                        m_offlineStorage->Shutdown();
+                    }
+                    else
+                    {
+                        m_system->stop();
+                    }
+                }
+#if HAVE_EXCEPTIONS
+                MATSDK_CATCH(...)
+                {
+                    m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
+                    throw;
+                }
+#endif
+                m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
+                if (m_storageShutdownPending)
+                {
+                    return;
+                }
                 LOG_TRACE("Telemetry system stopped");
             }
             m_system = nullptr;

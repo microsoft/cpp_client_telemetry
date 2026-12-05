@@ -8,6 +8,7 @@
 #if !defined (ANDROID) || defined(ENABLE_CAPI_HTTP_CLIENT)
 #include "http/HttpClient_CAPI.hpp"
 #endif
+#include "LogManagerImpl.hpp"
 #include "LogManagerProvider.hpp"
 #include "mat.h"
 #include "pal/TaskDispatcher_CAPI.hpp"
@@ -316,6 +317,11 @@ static evt_status_t mat_close(evt_context_t *ctx)
 {
     VERIFY_CLIENT_HANDLE(client, ctx);
     const auto result = static_cast<evt_status_t>(LogManagerProvider::Release(client->logmanager->GetLogConfiguration()));
+    if (result != STATUS_SUCCESS)
+    {
+        ctx->result = result;
+        return result;
+    }
     
     if (client->http != nullptr)
     {
@@ -359,9 +365,17 @@ static evt_status_t mat_upload(evt_context_t *ctx)
 static evt_status_t mat_flushAndTeardown(evt_context_t *ctx)
 {
     VERIFY_CLIENT_HANDLE(client, ctx);
-    client->logmanager->FlushAndTeardown();
-    ctx->result = STATUS_SUCCESS;
-    return STATUS_SUCCESS;
+    auto manager = static_cast<LogManagerImpl*>(client->logmanager);
+    MATSDK_TRY
+    {
+        manager->FlushAndTeardown();
+        ctx->result = manager->HasPendingStorageShutdown() ? STATUS_EFAIL : STATUS_SUCCESS;
+    }
+    MATSDK_CATCH(...)
+    {
+        ctx->result = STATUS_EFAIL;
+    }
+    return ctx->result;
 }
 
 static evt_status_t mat_flush(evt_context_t *ctx)

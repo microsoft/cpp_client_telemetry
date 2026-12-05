@@ -342,7 +342,11 @@ namespace MAT_NS_BEGIN {
 
     void OfflineStorageHandler::Initialize(IOfflineStorageObserver& observer)
     {
-        Shutdown();
+        if (!TryShutdown())
+        {
+            ReportIncompleteShutdown();
+            return;
+        }
         m_offlineStorageMemory.reset();
         m_offlineStorageDisk.reset();
         m_flushState = std::make_shared<FlushState>(this);
@@ -370,10 +374,33 @@ namespace MAT_NS_BEGIN {
 
     void OfflineStorageHandler::Shutdown()
     {
+        if (!TryShutdown())
+        {
+            ReportIncompleteShutdown();
+        }
+    }
+
+    void OfflineStorageHandler::ReportIncompleteShutdown()
+    {
+        LOG_ERROR("Offline storage shutdown deferred: could not persist all queued records");
+#if HAVE_EXCEPTIONS
+        throw std::runtime_error("Could not persist all queued records during offline storage shutdown");
+#endif
+    }
+
+    bool OfflineStorageHandler::IsShutdownPending() const
+    {
+        auto state = m_flushState;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        return state->phase == FlushState::Phase::Retryable;
+    }
+
+    bool OfflineStorageHandler::TryShutdown()
+    {
         LOG_TRACE("Shutting down offline storage handler");
         if (!BeginTeardown())
         {
-            return;
+            return true;
         }
         auto state = m_flushState;
         TeardownGuard teardown(state);
@@ -383,9 +410,10 @@ namespace MAT_NS_BEGIN {
             if (nullptr != m_offlineStorageMemory)
             {
                 m_offlineStorageMemory->ReleaseAllRecords();
+                ActivityGuard activity(m_logManager, true);
+                if (!FlushImpl())
                 {
-                    ActivityGuard activity(m_logManager, true);
-                    FlushImpl();
+                    return false;
                 }
             }
             state->shutdownStage = FlushState::ShutdownStage::MemoryShutdown;
@@ -407,6 +435,7 @@ namespace MAT_NS_BEGIN {
             state->shutdownStage = FlushState::ShutdownStage::Complete;
         }
         teardown.Complete();
+        return true;
     }
 
     /// <summary>
@@ -462,12 +491,13 @@ namespace MAT_NS_BEGIN {
         FlushImpl();
     }
 
-    void OfflineStorageHandler::FlushImpl()
+    bool OfflineStorageHandler::FlushImpl()
     {
         std::vector<StorageRecord> recordsToRecover;
         std::vector<StorageRecord> memoryOnlyRecords;
         size_t savedRecords = 0;
         bool notifySaved = false;
+        bool complete = true;
         MATSDK_TRY
         {
             // Flush could be executed from context of worker thread, as well as from TPM and
@@ -530,6 +560,7 @@ namespace MAT_NS_BEGIN {
                         totalSaved += std::min(batchSaved, recordsToRecover.size());
                         if (batchSaved != recordsToRecover.size())
                         {
+                            complete = false;
                             LOG_WARN("Flush: disk store failed for the batch of %zu records; returning it to the queue for retry",
                                      recordsToRecover.size());
                             ReturnRecordsToMemory(recordsToRecover);
@@ -547,7 +578,7 @@ namespace MAT_NS_BEGIN {
                     // Preserve the legacy per-record path and its unlimited drain.
                     recordsToRecover = m_offlineStorageMemory->GetRecords(
                         false, EventLatency_Unspecified);
-                    totalSaved = StoreRecordsIndividually(recordsToRecover);
+                    totalSaved = StoreRecordsIndividually(recordsToRecover, complete);
                 }
 
                 // Persistence and retry handling are complete; a later exception
@@ -610,6 +641,7 @@ namespace MAT_NS_BEGIN {
         {
             OnStorageRecordsSaved(savedRecords);
         }
+        return complete;
     }
 
     void OfflineStorageHandler::QueueScheduledFlush()
@@ -729,7 +761,7 @@ namespace MAT_NS_BEGIN {
         OnStorageFailed("Invalid parameters");
     }
 
-    size_t OfflineStorageHandler::StoreRecordsIndividually(std::vector<StorageRecord>& records)
+    size_t OfflineStorageHandler::StoreRecordsIndividually(std::vector<StorageRecord>& records, bool& complete)
     {
         size_t totalSaved = 0;
         std::vector<StorageRecord> recordsToRetry;
@@ -759,6 +791,7 @@ namespace MAT_NS_BEGIN {
                     continue;
                 }
 
+                complete = false;
                 for (size_t retryIndex = nextRecord; retryIndex < records.size(); ++retryIndex)
                 {
                     auto const& retryRecord = records[retryIndex];

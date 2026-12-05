@@ -291,7 +291,10 @@ namespace MAT_NS_BEGIN
                 }
                 ILogConfiguration& currentConfig = GetLogConfiguration();
                 auto result = LogManagerProvider::Release(currentConfig);
-                instance = nullptr;
+                if (result == STATUS_SUCCESS)
+                {
+                    instance = nullptr;
+                }
                 return result;
             }
             // already gone

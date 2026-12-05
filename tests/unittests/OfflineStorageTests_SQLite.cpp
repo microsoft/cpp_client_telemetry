@@ -1160,6 +1160,44 @@ TEST_F(OfflineStorageTests_SQLite, BatchStorageLimitRequiresMultipleTrims)
     EXPECT_GT(offlineStorage->GetRecordCount(EventLatency_Unspecified), size_t { 0 });
 }
 
+TEST_F(OfflineStorageTests_SQLite, BatchStorageLimitKeepsTrimmingWhenOnlyRecordCountDrops)
+{
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open(storageFilename.c_str(), &db), SQLITE_OK);
+    const int result = sqlite3_exec(db, "PRAGMA page_size=65536; PRAGMA auto_vacuum=FULL; VACUUM;", nullptr, nullptr, nullptr);
+    const int closeResult = sqlite3_close(db);
+    ASSERT_EQ(result, SQLITE_OK);
+    ASSERT_EQ(closeResult, SQLITE_OK);
+
+    constexpr size_t maximumSize = 512 * 1024;
+    EXPECT_CALL(configMock, GetOfflineStorageMaximumSizeBytes()).WillRepeatedly(Return(maximumSize));
+    configMock[CFG_BOOL_ENABLE_DB_DROP_IF_FULL] = false;
+    initializeStorage(false);
+
+    std::vector<StorageRecord> records;
+    for (int i = 0; i < 40; ++i)
+    {
+        records.emplace_back("small-" + std::to_string(i), "token", EventLatency_Normal,
+            EventPersistence_Normal, i + 1, StorageBlob(1));
+    }
+    records.emplace_back("large", "token", EventLatency_Normal,
+        EventPersistence_Normal, 41, StorageBlob(4 * 65536));
+    ASSERT_EQ(offlineStorage->StoreRecords(records), records.size());
+
+    const size_t oversized = offlineStorage->GetSize();
+    ASSERT_GT(oversized, maximumSize);
+    ASSERT_LE(oversized, 2 * maximumSize);
+    ASSERT_TRUE(offlineStorage->ResizeDb());
+    ASSERT_LT(offlineStorage->GetRecordCount(EventLatency_Unspecified), records.size());
+    ASSERT_EQ(offlineStorage->GetSize(), oversized);
+
+    configMock[CFG_BOOL_ENABLE_DB_DROP_IF_FULL] = true;
+    std::vector<StorageRecord> next{{"next", "token", EventLatency_Normal,
+        EventPersistence_Normal, 42, StorageBlob(1)}};
+    ASSERT_EQ(offlineStorage->StoreRecords(next), 1u);
+    EXPECT_LE(offlineStorage->GetSize(), maximumSize);
+}
+
 TEST_F(OfflineStorageTests_SQLite, StorageLimitIncludesLargePageOverhead)
 {
     sqlite3* db = nullptr;

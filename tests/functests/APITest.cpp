@@ -19,6 +19,7 @@
 #include <LogManager.hpp>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -1254,18 +1255,17 @@ TEST(APITest, LogManager_BadStoragePath_Test)
     auto& config = LogManager::GetLogConfiguration();
     config[CFG_INT_TRACE_LEVEL_MASK] = 0xFFFFFFFF; // API calls + Global mask for general messages - less SQL
     config[CFG_INT_TRACE_LEVEL_MIN] = ACTTraceLevel_Trace;
-    config[CFG_INT_MAX_TEARDOWN_TIME] = 16;
+    config[CFG_INT_MAX_TEARDOWN_TIME] = 0;
 
+    const std::string missingDirectory = GetTempDirectory() + "invalid-storage-" + PAL::generateUuidString();
     std::vector<std::string> paths =
     {
 #ifdef _WIN32
-        "T:\\invalid\\file\\path",               // This fails - no offline storage
-        u8"C:\\неправильный\\каталог\\utf-8",    // This fails - no offline storage
-        u8"C:\\Проверка-проверка 1 2 3\\файл.db" // This should pass if dir exists
+        missingDirectory + "\\file.db",
+        missingDirectory + u8"\\каталог\\файл.db"
 #else
-        "/invalid/file/path",
-        u8"/неправильный/каталог/utf-8",         // This fails - no offline storage
-        u8"/Проверка-проверка 1 2 3/файл.db"     // This should pass if dir exists
+        missingDirectory + "/file.db",
+        missingDirectory + u8"/каталог/файл.db"
 #endif
     };
 
@@ -1274,13 +1274,20 @@ TEST(APITest, LogManager_BadStoragePath_Test)
         debugListener.storageFailed = false;
         config[CFG_STR_CACHE_FILE_PATH] = path.c_str();
         ILogger *result = LogManager::Initialize(TEST_TOKEN, config);
+        ASSERT_NE(result, nullptr);
         LogManager::AddEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);
-        EXPECT_EQ(true, (result != NULL));
+        LogManager::PauseTransmission();
         result->LogEvent("test");
         LogManager::Flush();
-        LogManager::FlushAndTeardown();
+#if HAVE_EXCEPTIONS
+        EXPECT_THROW(LogManager::FlushAndTeardown(), std::runtime_error);
+#else
+        EXPECT_EQ(LogManager::FlushAndTeardown(), STATUS_EFAIL);
+#endif
         LogManager::RemoveEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);
         EXPECT_EQ(true, debugListener.storageFailed);
+        EXPECT_EQ(LogManager::DeleteData(), STATUS_SUCCESS);
+        ASSERT_EQ(LogManager::FlushAndTeardown(), STATUS_SUCCESS);
     }
 
 }

@@ -32,6 +32,7 @@
 #include "IDataInspector.hpp"
 #include "offline/LogSessionDataProvider.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <set>
@@ -131,6 +132,8 @@ namespace MAT_NS_BEGIN
 
     using LoggerMap = std::map<std::string, std::unique_ptr<Logger>>;
 
+    class OfflineStorageHandler;
+
     class DeadLoggers
     {
        public:
@@ -155,6 +158,7 @@ namespace MAT_NS_BEGIN
         virtual void Configure() final;
 
         virtual void FlushAndTeardown() final;
+        bool HasPendingStorageShutdown() const noexcept { return m_storageShutdownPending; }
 
         virtual status_t Flush() final;
         virtual status_t UploadNow() final;
@@ -332,9 +336,10 @@ namespace MAT_NS_BEGIN
 
         AuthTokensController m_authTokensController;
 
-        std::unique_ptr<IOfflineStorage> m_offlineStorage;
+        std::unique_ptr<OfflineStorageHandler> m_offlineStorage;
         std::unique_ptr<LogSessionDataProvider> m_logSessionDataProvider;
         bool m_isSystemStarted{};
+        std::atomic<bool> m_storageShutdownPending{false};
         std::unique_ptr<ITelemetrySystem> m_system;
 
         bool m_alive;

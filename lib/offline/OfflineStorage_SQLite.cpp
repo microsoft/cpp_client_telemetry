@@ -256,10 +256,10 @@ namespace MAT_NS_BEGIN {
                 LOCKGUARD(m_resizeLock); //Serialize resize operations
                 m_resizing = true;
                 // A batch can exceed the limit by more than one 25% trim.
+                bool madeProgress = false;
                 while (m_DbSizeEstimate > m_DbSizeLimit)
                 {
-                    const size_t previousSize = GetSize();
-                    if (!ResizeDb() || m_DbSizeEstimate >= previousSize)
+                    if (!ResizeDb(madeProgress) || !madeProgress)
                     {
                         break;
                     }
@@ -1169,6 +1169,12 @@ namespace MAT_NS_BEGIN {
 
     bool OfflineStorage_SQLite::ResizeDb()
     {
+        bool madeProgress = false;
+        return ResizeDb(madeProgress);
+    }
+
+    bool OfflineStorage_SQLite::ResizeDb(bool& madeProgress)
+    {
         LOCKGUARD(m_lock);
         if (!m_db) {
             LOG_ERROR("Failed to resize DB: database is not open");
@@ -1177,8 +1183,9 @@ namespace MAT_NS_BEGIN {
 
         size_t eventsDropped = 0;
         bool compactDatabase = false;
-        m_DbSizeEstimate = GetSize();
-        if (m_DbSizeEstimate <= m_DbSizeLimit)
+        const size_t previousSize = GetSize();
+        m_DbSizeEstimate = previousSize;
+        if (previousSize <= m_DbSizeLimit)
             return false;
 
         {
@@ -1191,7 +1198,7 @@ namespace MAT_NS_BEGIN {
             }
 #endif
             auto count = GetRecordCountUnsafe(EventLatency::EventLatency_Unspecified);
-            if (m_DbSizeEstimate > 2 * m_DbSizeLimit)
+            if (previousSize > 2 * m_DbSizeLimit)
             {
                 LOG_TRACE("DB is too big, deleting...");
                 if (!SqliteStatement(*m_db, "DELETE FROM " TABLE_NAME_EVENTS).execute())
@@ -1241,7 +1248,9 @@ namespace MAT_NS_BEGIN {
             return false;
         }
 
-        m_DbSizeEstimate = GetSize();
+        const size_t newSize = GetSize();
+        m_DbSizeEstimate = newSize;
+        madeProgress = eventsDropped != 0 || (newSize != 0 && newSize < previousSize);
         DebugEvent evt(DebugEventType::EVT_DROPPED);
         evt.param1 = eventsDropped;
         evt.param2 = static_cast<size_t>(DROPPED_REASON_OFFLINE_STORAGE_OVERFLOW);

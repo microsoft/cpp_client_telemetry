@@ -34,6 +34,7 @@ namespace MAT_NS_BEGIN {
         virtual ~OfflineStorageHandler() override;
         virtual void Initialize(IOfflineStorageObserver& observer) override;
         virtual void Shutdown() override;
+        bool IsShutdownPending() const;
         virtual void Flush() override;
         virtual bool StoreRecord(StorageRecord const& record) override;
         virtual size_t StoreRecords(std::vector<StorageRecord> & records) override;
@@ -107,11 +108,13 @@ namespace MAT_NS_BEGIN {
 
     private:
         bool BeginTeardown();
+        bool TryShutdown();
+        void ReportIncompleteShutdown();
         void QueueScheduledFlush();
-        void FlushImpl();
+        bool FlushImpl();
         bool IsBatchedStorageFlushEnabled();
         void ReportInvalidDiskRecord(StorageRecord const& record);
-        size_t StoreRecordsIndividually(std::vector<StorageRecord>& records);
+        size_t StoreRecordsIndividually(std::vector<StorageRecord>& records, bool& complete);
         size_t ReturnRecordsToMemory(std::vector<StorageRecord> const& records);
 
     };

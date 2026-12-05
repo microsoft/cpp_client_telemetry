@@ -952,6 +952,36 @@ TEST_F(OfflineStorageLifecycleTests, PartialBatchMutationRetainsRecordsForRetry)
     handler->Shutdown();
 }
 
+TEST_F(OfflineStorageLifecycleTests, ShortShutdownWritesRetainStorageUntilReinitializeCanFlush)
+{
+    ASSERT_TRUE(StoreTwo());
+    EXPECT_CALL(*disk, StoreRecords(_))
+        .WillOnce(Return(0))
+        .WillOnce(Return(1));
+    EXPECT_CALL(observer, OnStorageRecordsSaved(0));
+    EXPECT_CALL(observer, OnStorageRecordsSaved(1));
+
+#if HAVE_EXCEPTIONS
+    EXPECT_THROW(handler->Shutdown(), std::runtime_error);
+#else
+    handler->Shutdown();
+#endif
+    EXPECT_EQ(memory->GetRecordCount(), 2u);
+#if HAVE_EXCEPTIONS
+    EXPECT_THROW(handler->Initialize(observer), std::runtime_error);
+#else
+    handler->Initialize(observer);
+#endif
+    EXPECT_EQ(memory->GetRecordCount(), 2u);
+
+    ExpectSaved(2);
+    EXPECT_CALL(*disk, Shutdown()).Times(2);
+    EXPECT_CALL(*disk, Initialize(Ref(*handler)));
+    handler->Initialize(observer);
+    EXPECT_EQ(memory->GetRecordCount(), 0u);
+    handler->Shutdown();
+}
+
 TEST_F(OfflineStorageLifecycleTests, SavedObserverCanWaitForAnotherFlush)
 {
     ASSERT_TRUE(StoreTwo());
@@ -1632,7 +1662,12 @@ TEST(OfflineStorageHandlerFlushTests, FailedDiskStoreDuringFlushReturnsRecordsTo
     // returned to the in-memory queue rather than silently dropped.
     EXPECT_EQ(handler.GetRecordCount(), kCount);
 
+#if HAVE_EXCEPTIONS
+    EXPECT_THROW(handler.Shutdown(), std::runtime_error);
+#else
     handler.Shutdown();
+#endif
+    EXPECT_EQ(handler.GetRecordCount(), kCount);
 }
 
 TEST(OfflineStorageHandlerFlushTests, EventLatencyOffIsDroppedWithoutReportingStoreFailure)
