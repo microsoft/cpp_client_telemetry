@@ -34,6 +34,7 @@
 #include <curl/curl.h>
 
 #include <dlfcn.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "IHttpClient.hpp"
@@ -104,17 +105,18 @@ inline CurlModulePinState& GetCurlModulePinState() noexcept
 }
 
 /**
- * Keep the module that contains libcurl mapped for the rest of the process.
+ * Keep the module that contains libcurl mapped for the rest of the process
+ * before enabling quick-exit cleanup.
  *
- * CURLOPT_QUICK_EXIT lets teardown abandon a resolver thread that is still
- * blocked in getaddrinfo(). That thread later returns into libcurl's code, so
+ * Quick-exit cleanup can leave resolver workers running after both failed and
+ * successful transfers. Those workers later return into libcurl's code, so
  * unloading the module first (a shared libcurl losing its last reference, or a
- * library that links libcurl statically) would crash. Pinning happens once,
- * only after such an abandonment, so hosts that never stall can still unload
- * the module. Best effort: a module that cannot be pinned (for example the
- * main executable, which is never unloaded) is left as is.
+ * library that links libcurl statically) would crash. Pinning must happen
+ * before any worker starts, not from a worker that teardown may be joining.
+ * The main executable is already process-lifetime. For another module, if
+ * pinning fails, quick-exit cleanup stays disabled.
  */
-inline bool PinCurlModuleForAbandonedResolver() noexcept
+inline bool PinCurlModuleForQuickExit() noexcept
 {
     CurlModulePinState& state = GetCurlModulePinState();
 #if defined(RTLD_NOLOAD) && defined(RTLD_NODELETE)
@@ -122,6 +124,16 @@ inline bool PinCurlModuleForAbandonedResolver() noexcept
         Dl_info info {};
         if (dladdr(reinterpret_cast<const void*>(&curl_easy_init), &info) == 0 || info.dli_fname == nullptr)
         {
+            return;
+        }
+        struct stat moduleInfo {};
+        struct stat executableInfo {};
+        if (stat(info.dli_fname, &moduleInfo) == 0 &&
+            stat("/proc/self/exe", &executableInfo) == 0 &&
+            moduleInfo.st_dev == executableInfo.st_dev &&
+            moduleInfo.st_ino == executableInfo.st_ino)
+        {
+            state.pinned.store(true, std::memory_order_release);
             return;
         }
         // The handle is deliberately never closed; RTLD_NODELETE pins the module.
@@ -349,7 +361,6 @@ public:
             return;
         }
 
-#if LIBCURL_VERSION_NUM >= 0x075000
         const curl_version_info_data* versionInfo = curl_version_info(CURLVERSION_NOW);
         if (versionInfo == nullptr)
         {
@@ -359,8 +370,27 @@ public:
             EmitCreationEvent(OnCreateFailed);
             return;
         }
+#if LIBCURL_VERSION_NUM >= 0x075000
         m_usePrereqCallback = versionInfo->version_num >= 0x075000;
 #endif
+        if (versionInfo->version_num >= 0x075700)
+        {
+            if (PinCurlModuleForQuickExit())
+            {
+                const CURLcode quickExitResult = curl_easy_setopt(curl, MATSDK_CURLOPT_QUICK_EXIT, 1L);
+                const bool useQuickExit = quickExitResult == CURLE_OK;
+                if (!useQuickExit)
+                {
+                    LOG_WARN("curl_easy_setopt(CURLOPT_QUICK_EXIT) failed: %s",
+                             curl_easy_strerror(quickExitResult));
+                }
+                m_useMultiQuickExit = useQuickExit && versionInfo->version_num >= 0x081400;
+            }
+            else
+            {
+                LOG_WARN("Quick-exit cleanup disabled because libcurl's module could not be pinned");
+            }
+        }
 
         if (!SetOption(CURLOPT_VERBOSE, 0L) ||
             !SetOption(CURLOPT_URL, m_url.c_str()) ||
@@ -392,14 +422,6 @@ public:
 
         // With NOSIGNAL, a synchronous resolver may still prevent libcurl from
         // enforcing a strict deadline until the resolver call returns.
-
-        // Teardown drains every operation, and curl_easy_cleanup() otherwise
-        // joins a resolver thread that can stay blocked in getaddrinfo() for the
-        // system DNS timeout when the collector is unreachable, stalling host
-        // process exit. Best effort: an older runtime libcurl rejects it.
-        // A resolver thread abandoned this way runs until getaddrinfo()
-        // returns; PerformAbortable() pins libcurl's module when that happens.
-        (void)curl_easy_setopt(curl, MATSDK_CURLOPT_QUICK_EXIT, 1L);
 
         // Headers are copied into m_headersChunk during construction and the
         // curl_slist is kept alive until destruction, so the original map does
@@ -868,6 +890,7 @@ protected:
     curl_socket_t sockextr = CURL_SOCKET_BAD;
 
     bool m_usePrereqCallback{false};  // Chosen once from the loaded libcurl version.
+    bool m_useMultiQuickExit{false};  // Available since libcurl 8.20.0.
     bool m_connectionReady{false};    // Only accessed by the transfer's worker thread.
 
     curl_off_t nread = 0;
@@ -1027,21 +1050,6 @@ protected:
     }
 
     /**
-     * Whether teardown may leave a resolver thread blocked in getaddrinfo():
-     * the transfer was cut short before name resolution finished.
-     */
-    bool ResolverMayBeAbandoned(CURLcode result) const noexcept
-    {
-        if (result != CURLE_ABORTED_BY_CALLBACK && result != CURLE_OPERATION_TIMEDOUT)
-        {
-            return false;
-        }
-        double nameLookupSeconds = 0.0;
-        return curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME, &nameLookupSeconds) != CURLE_OK ||
-               nameLookupSeconds <= 0.0;
-    }
-
-    /**
      * Run the transfer on a private multi handle so cancellation is observed
      * within one poll slice. curl_easy_perform() does not invoke the progress
      * callback while a name is resolving, so an abort during a stalled DNS
@@ -1055,9 +1063,17 @@ protected:
         {
             return CURLE_OUT_OF_MEMORY;
         }
-        // From libcurl 8.20.0 resolver threads belong to the multi handle; do
-        // not join them.
-        (void)curl_multi_setopt(multi, MATSDK_CURLMOPT_QUICK_EXIT, 1L);
+        // From libcurl 8.20.0 resolver threads belong to the multi handle; only
+        // detach them after the module was pinned during operation creation.
+        if (m_useMultiQuickExit)
+        {
+            const CURLMcode quickExitResult = curl_multi_setopt(multi, MATSDK_CURLMOPT_QUICK_EXIT, 1L);
+            if (quickExitResult != CURLM_OK)
+            {
+                LOG_WARN("curl_multi_setopt(CURLMOPT_QUICK_EXIT) failed: %s",
+                         curl_multi_strerror(quickExitResult));
+            }
+        }
         if (curl_multi_add_handle(multi, curl) != CURLM_OK)
         {
             curl_multi_cleanup(multi);
@@ -1096,10 +1112,6 @@ protected:
             }
         }
 
-        if (ResolverMayBeAbandoned(result) && !PinCurlModuleForAbandonedResolver())
-        {
-            LOG_WARN("Could not pin libcurl's module; it must not be unloaded while a DNS lookup is pending");
-        }
         curl_multi_remove_handle(multi, curl);
         curl_multi_cleanup(multi);
         return result;

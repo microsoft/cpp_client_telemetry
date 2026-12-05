@@ -1305,6 +1305,29 @@ extern "C" int getaddrinfo(const char* node, const char* service, const struct a
 
 // Destroying the client while name resolution is stalled must abort and drain
 // promptly: neither the abort nor curl_easy_cleanup() may wait for the resolver.
+class NoProxyRecordingCallback : public RecordingCallback
+{
+public:
+    CURLcode noProxyResult() const
+    {
+        return m_noProxyResult;
+    }
+
+    void OnHttpStateEvent(HttpStateEvent state, void* handle, size_t size) override
+    {
+        if (state == OnCreated)
+        {
+            m_noProxyResult = handle == nullptr
+                ? CURLE_FAILED_INIT
+                : curl_easy_setopt(static_cast<CURL*>(handle), CURLOPT_NOPROXY, "*");
+        }
+        RecordingCallback::OnHttpStateEvent(state, handle, size);
+    }
+
+private:
+    CURLcode m_noProxyResult {CURLE_FAILED_INIT};
+};
+
 TEST(HttpClientCurlDnsStallTests, DestroyingClientDuringStalledResolutionDoesNotHang)
 {
     const curl_version_info_data* versionInfo = curl_version_info(CURLVERSION_NOW);
@@ -1319,11 +1342,12 @@ TEST(HttpClientCurlDnsStallTests, DestroyingClientDuringStalledResolutionDoesNot
     }
 
     const uint64_t generation = BeginDnsStall();
-    RecordingCallback callback;
+    NoProxyRecordingCallback callback;
     std::unique_ptr<HttpClient_Curl> client(new HttpClient_Curl());
     std::unique_ptr<IHttpRequest> request(client->CreateRequest());
     request->SetUrl(std::string("http://") + kStalledHost + "/stall");
     client->SendRequestAsync(request.get(), &callback);
+    ASSERT_EQ(callback.noProxyResult(), CURLE_OK);
 
     bool entered = false;
     {
