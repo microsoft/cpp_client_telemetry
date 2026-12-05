@@ -141,6 +141,8 @@ namespace MAT_NS_BEGIN {
 
         static ILogManager* GetOwned(const std::shared_ptr<ILogConfiguration>& configuration, status_t& status);
 
+        static bool CanAcquireLease(ILogManager* manager);
+
         static status_t Release(const char* module)
         {
             return (instance().release(module)) ?

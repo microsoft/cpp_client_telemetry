@@ -147,6 +147,13 @@ namespace MAT_NS_BEGIN
         return manager;
     }
 
+    bool LogManagerFactory::CanAcquireLease(ILogManager* manager)
+    {
+        LOCKGUARD(ILogManagerInternal::managers_lock);
+        return ILogManagerInternal::managers.count(manager) &&
+               static_cast<LogManagerImpl*>(manager)->CanAcquireLease();
+    }
+
     ILogManager* LogManagerFactory::lease(ILogConfiguration& c, const std::shared_ptr<ILogConfiguration>& owner)
     {
         std::string name;

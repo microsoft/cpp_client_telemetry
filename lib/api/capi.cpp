@@ -106,6 +106,8 @@ static evt_status_t mat_open_core(
     {
         auto client = std::make_shared<capi_client>();
         client->ctx_data = config;
+        std::shared_ptr<capi_client> duplicate;
+        ILogManager* duplicateManager = nullptr;
         {
             LOCKGUARD(mtx);
             for (;; ++code)
@@ -119,12 +121,25 @@ static evt_status_t mat_open_core(
                 }
                 if (existing->second->ctx_data == config)
                 {
-                    const bool open = existing->second->logmanager != nullptr;
-                    ctx->handle = open ? code : 0;
-                    ctx->result = static_cast<evt_status_t>(open ? EALREADY : EFAULT);
-                    return ctx->result;
+                    duplicate = existing->second;
+                    duplicateManager = duplicate->logmanager;
+                    break;
                 }
             }
+        }
+
+        if (duplicate)
+        {
+            // Don't hold the handle lock while the factory verifies the manager's lifetime.
+            if (LogManagerFactory::CanAcquireLease(duplicateManager) && find_open_client(code) == duplicate)
+            {
+                ctx->handle = code;
+                ctx->result = static_cast<evt_status_t>(EALREADY);
+                return EALREADY;
+            }
+            ctx->handle = 0;
+            ctx->result = static_cast<evt_status_t>(EFAULT);
+            return EFAULT;
         }
 
         if (config[0] == '{')

@@ -957,6 +957,38 @@ TEST(APITest, C_API_SharedClientsReleaseTheirOwnLeases)
     }
 }
 
+TEST(APITest, C_API_DuplicateOpenRejectsRetiringManagerAfterFailedClose)
+{
+    const auto directory = "missing-capi-" + PAL::generateUuidString();
+#ifdef _WIN32
+    const auto path = directory + "\\\\cache.db";
+#else
+    const auto path = directory + "/cache.db";
+#endif
+    const auto config = "{\"name\":\"capi-failed-close\",\"maxTeardownUploadTimeInSec\":0,\"cacheFilePath\":\"" + path + "\"}";
+    const auto handle = evt_open(config.c_str());
+    ASSERT_NE(handle, 0);
+    ASSERT_EQ(evt_pause(handle), STATUS_SUCCESS);
+    EXPECT_EQ(evt_open(config.c_str()), handle);
+    evt_prop event[] = TELEMETRY_EVENT(
+        _STR(COMMONFIELDS_EVENT_NAME, EVENT_NAME_PURE_C),
+        _STR(COMMONFIELDS_IKEY, TEST_TOKEN)
+    );
+    ASSERT_EQ(evt_log(handle, event), STATUS_SUCCESS);
+
+    ASSERT_EQ(evt_close(handle), STATUS_EFAIL);
+    auto client = capi_get_client(handle);
+    ASSERT_NE(client, nullptr);
+    EXPECT_EQ(evt_open(config.c_str()), 0);
+    EXPECT_EQ(client->logmanager->DeleteData(), STATUS_SUCCESS);
+    ASSERT_EQ(evt_close(handle), STATUS_SUCCESS);
+    EXPECT_EQ(capi_get_client(handle), nullptr);
+
+    const auto reopened = evt_open(config.c_str());
+    ASSERT_NE(reopened, 0);
+    EXPECT_EQ(evt_close(reopened), STATUS_SUCCESS);
+}
+
 #if defined(_WIN32)
 TEST(APITest, UTC_Callback_Test)
 {
