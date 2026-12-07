@@ -33,6 +33,7 @@ class BuildRunnerTests(unittest.TestCase):
         self.write_script(
             "out/tests/functests/FuncTests",
             'printf "concurrent %s\\n" "$*" >> "$CALLS"\n'
+            # Use shell noclobber to claim one role without an external mkdir.
             'if (set -C; : > "$CASE_ROOT/first-child") 2>/dev/null; then\n'
             '  sleep 0.05\n'
             '  echo first-finished >> "$CALLS"\n'
