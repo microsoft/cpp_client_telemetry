@@ -777,6 +777,22 @@ TEST_F(BasicFuncTests, sendSamePriorityNormalEvents)
     FlushAndTeardown();
 }
 
+TEST_F(BasicFuncTests, teardownDoesNotWaitForQueuedRecords)
+{
+    CleanStorage();
+    Initialize(5);
+    for (int i = 0; i < 50; i++)
+    {
+        logger->LogEvent("queued_event");
+    }
+    LogManager::Flush();
+
+    // Teardown cannot start uploads, so queued records must not consume the 5 s budget.
+    auto start = PAL::getMonotonicTimeMs();
+    LogManager::FlushAndTeardown();
+    EXPECT_LT(PAL::getMonotonicTimeMs() - start, 4000u);
+}
+
 TEST_F(BasicFuncTests, sendDifferentPriorityEvents)
 {
     CleanStorage();

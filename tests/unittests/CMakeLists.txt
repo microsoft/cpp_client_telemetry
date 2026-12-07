@@ -73,6 +73,12 @@ else()
   set_source_files_properties(OfflineStorageTests.cpp PROPERTIES COMPILE_OPTIONS /bigobj)
 endif()
 
+# Standalone zcalloc regression; it compiles the vendored zutil.c directly.
+if(NOT MATSDK_PLATFORM_IOS)
+  add_executable(zlib-allocation-test ../zlib-allocation-test.c)
+  add_test(NAME zlib-allocation-test COMMAND zlib-allocation-test)
+endif()
+
 # Enable Azure Monitor unit tests when the module is present.
 # The AIJsonSerializer test sources are guarded by HAVE_MAT_AI.
 if (EXISTS "${PROJECT_SOURCE_DIR}/lib/modules/azmon/AIJsonSerializer.hpp")
@@ -162,8 +168,3 @@ endif()
 add_test(NAME UnitTests COMMAND UnitTests
   "--gtest_output=xml:${PROJECT_BINARY_DIR}/test-reports/UnitTests.xml")
 set_tests_properties(UnitTests PROPERTIES WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
-
-if(NOT MATSDK_PLATFORM_IOS)
-  add_executable(zlib-allocation-test ../zlib-allocation-test.c)
-  add_test(NAME zlib-allocation-test COMMAND zlib-allocation-test)
-endif()

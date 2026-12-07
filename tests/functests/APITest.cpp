@@ -1377,11 +1377,8 @@ TEST(APITest, LogManager_BadStoragePath_Test)
         LogManager::PauseTransmission();
         result->LogEvent("test");
         LogManager::Flush();
-#if HAVE_EXCEPTIONS
-        EXPECT_THROW(LogManager::FlushAndTeardown(), std::runtime_error);
-#else
         EXPECT_EQ(LogManager::FlushAndTeardown(), STATUS_EFAIL);
-#endif
+
         EXPECT_EQ(LogManager::GetLogger(), nullptr);
         EXPECT_EQ(LogManager::Initialize(TEST_TOKEN, config), nullptr);
         LogManager::RemoveEventListener(DebugEventType::EVT_STORAGE_FAILED, debugListener);

@@ -50,6 +50,8 @@ namespace MAT_NS_BEGIN
        public:
         /// <summary>
         /// Flushes any pending telemetry events in memory to disk, and tears-down the telemetry logging system.
+        /// Does not throw if events cannot be persisted; they stay queued and LogManagerProvider::Release()
+        /// retries them and reports STATUS_EFAIL. Concurrent callers wait for the first teardown to finish.
         /// </summary>
         virtual void FlushAndTeardown() = 0;
 

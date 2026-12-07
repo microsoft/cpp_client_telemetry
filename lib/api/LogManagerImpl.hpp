@@ -37,6 +37,7 @@
 #include <exception>
 #include <mutex>
 #include <set>
+#include <thread>
 
 namespace MAT_NS_BEGIN
 {
@@ -372,11 +373,41 @@ namespace MAT_NS_BEGIN
        private:
         friend class LogManagerFactory;
         enum class TeardownState { Open, InProgress, Retiring };
-        bool BeginTeardown() noexcept { return m_teardownState.exchange(TeardownState::InProgress) != TeardownState::InProgress; }
-        void EndTeardown() noexcept { m_teardownState = TeardownState::Retiring; }
+        bool BeginTeardown() noexcept
+        {
+            if (m_teardownState.exchange(TeardownState::InProgress) == TeardownState::InProgress)
+            {
+                return false;
+            }
+            m_teardownOwner = std::this_thread::get_id();
+            return true;
+        }
+        void EndTeardown() noexcept
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_teardownMutex);
+                m_teardownOwner = std::thread::id();
+                m_teardownState = TeardownState::Retiring;
+            }
+            m_teardownCv.notify_all();
+        }
+        // Waits for another thread's teardown; returns false when this thread already owns it.
+        bool WaitForConcurrentTeardown()
+        {
+            std::unique_lock<std::mutex> lock(m_teardownMutex);
+            if (m_teardownOwner == std::this_thread::get_id())
+            {
+                return false;
+            }
+            m_teardownCv.wait(lock, [this] { return m_teardownState != TeardownState::InProgress; });
+            return true;
+        }
         bool CanAcquireLease() const noexcept { return m_teardownState == TeardownState::Open; }
         bool CompleteTeardown();
         std::atomic<TeardownState> m_teardownState{TeardownState::Open};
+        std::atomic<std::thread::id> m_teardownOwner{};
+        std::mutex m_teardownMutex;
+        std::condition_variable m_teardownCv;
     };
 
 }
