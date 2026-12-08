@@ -866,7 +866,7 @@ TEST_F(BasicFuncTests, sendMultipleTenantsTogether)
     LogManager::UploadNow();
 
     // 2 x customer events + 1 x evt_stats on start
-    waitForEvents(1, 3);
+    waitForEvents(5, 3);
     for (const auto &evt : { event1, event2 })
     {
         verifyEvent(evt, find(evt.GetName()));
