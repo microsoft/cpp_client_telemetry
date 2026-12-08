@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -86,10 +87,12 @@ namespace MAT_NS_BEGIN {
             // teardown call is unspecified -- if this were destroyed first,
             // Release() would walk already-freed std::map nodes (a downstream
             // consumer observed this as EXC_BAD_ACCESS in release() at process
-            // exit). Leaking one small, fixed-size object avoids the ordering
-            // hazard entirely; the OS reclaims it when the process exits.
-            static LogManagerFactory& impl = *new LogManagerFactory();
-            return impl;
+            // exit). Keep the factory alive without a destructor, like GetPAL().
+            // Static storage also avoids leaking a heap allocation every time
+            // an embedding shared library is unloaded and reloaded.
+            alignas(LogManagerFactory) static unsigned char storage[sizeof(LogManagerFactory)];
+            static LogManagerFactory* impl = ::new (storage) LogManagerFactory();
+            return *impl;
         }
 
     public:

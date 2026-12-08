@@ -959,6 +959,9 @@ namespace MAT_NS_BEGIN {
 
     bool OfflineStorage_SQLite::initializeDatabase()
     {
+        // Processes sharing a cache file contend for BEGIN EXCLUSIVE; absorb brief contention.
+        // Keep this short: teardown runs several statements and must stay well under a second.
+        SqliteStatement(*m_db, "PRAGMA busy_timeout=50").select();
         SqliteStatement(*m_db, "PRAGMA auto_vacuum=FULL").select();
         SqliteStatement(*m_db, "PRAGMA journal_mode=WAL").select();
         SqliteStatement(*m_db, "PRAGMA synchronous=NORMAL").select();

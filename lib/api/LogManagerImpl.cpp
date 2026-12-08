@@ -218,7 +218,8 @@ namespace MAT_NS_BEGIN
         else
         {
             std::string filename = (const char*)m_logConfiguration[CFG_STR_CACHE_FILE_PATH];
-            if (filename.find(PATH_SEPARATOR_CHAR) == std::string::npos)
+            // ":memory:" names SQLite's private in-memory database, not a temp-relative file.
+            if (filename != ":memory:" && filename.find(PATH_SEPARATOR_CHAR) == std::string::npos)
             {
                 cacheFilePath += filename;
                 m_logConfiguration[CFG_STR_CACHE_FILE_PATH] = cacheFilePath;
@@ -413,26 +414,46 @@ namespace MAT_NS_BEGIN
 
     void LogManagerImpl::FlushAndTeardown()
     {
+        // Incomplete persistence stays retryable through Release() and the C API status;
+        // this void API must not turn it into an exception at caller shutdown.
         if (!FlushAndTeardownWithStatus())
         {
-#if HAVE_EXCEPTIONS
-            throw std::runtime_error("Log manager teardown did not complete");
-#endif
+            LOG_WARN("Log manager teardown did not complete; queued records remain pending");
         }
     }
 
     bool LogManagerImpl::FlushAndTeardownWithStatus()
     {
-        if (!BeginTeardown())
+        while (!BeginTeardown())
         {
-            return false;
+            // Match the old serialized teardown: later callers wait, then observe the result.
+            if (!WaitForConcurrentTeardown())
+            {
+                return false;
+            }
         }
         struct ResetOnExit
         {
             LogManagerImpl& manager;
             ~ResetOnExit() { manager.EndTeardown(); }
         } reset{*this};
+#if HAVE_EXCEPTIONS
+        try
+        {
+            return CompleteTeardown();
+        }
+        catch (...)
+        {
+            // Storage that could not persist stays retryable; other failures still propagate.
+            if (m_storageShutdownPending)
+            {
+                return false;
+            }
+            throw;
+        }
+#else
         return CompleteTeardown();
+#endif
     }
 
     bool LogManagerImpl::CompleteTeardown()

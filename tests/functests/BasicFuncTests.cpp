@@ -20,6 +20,7 @@
 #include "LogManager.hpp"
 
 #include "CompliantByDefaultFilterApi.hpp"
+#include "TransmitProfiles.hpp"
 
 #include <fstream>
 #include <atomic>
@@ -739,6 +740,19 @@ TEST_F(BasicFuncTests, sendSamePriorityNormalEvents)
     CleanStorage();
     Initialize();
 
+    const std::string testProfile = R"(
+        [
+            {
+                "name": "BasicFuncTestsFast",
+                "rules": [
+                    {"timers": [1, 1, 1]}
+                ]
+            }
+        ]
+    )";
+    ASSERT_TRUE(TransmitProfiles::load(testProfile));
+    ASSERT_EQ(LogManager::SetTransmitProfile("BasicFuncTestsFast"), STATUS_SUCCESS);
+
     EventProperties event("first_event");
     event.SetPriority(EventPriority_Normal);
     event.SetProperty("property", "value");
@@ -775,6 +789,23 @@ TEST_F(BasicFuncTests, sendSamePriorityNormalEvents)
     }
 
     FlushAndTeardown();
+    TransmitProfiles::reset();
+}
+
+TEST_F(BasicFuncTests, teardownDoesNotWaitForQueuedRecords)
+{
+    CleanStorage();
+    Initialize(5);
+    for (int i = 0; i < 50; i++)
+    {
+        logger->LogEvent("queued_event");
+    }
+    LogManager::Flush();
+
+    // Teardown cannot start uploads, so queued records must not consume the 5 s budget.
+    auto start = PAL::getMonotonicTimeMs();
+    LogManager::FlushAndTeardown();
+    EXPECT_LT(PAL::getMonotonicTimeMs() - start, 4000u);
 }
 
 TEST_F(BasicFuncTests, sendDifferentPriorityEvents)
