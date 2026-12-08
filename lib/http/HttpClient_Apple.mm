@@ -580,24 +580,33 @@ void HttpClient_Apple::SendRequestAsync(IHttpRequest* request, IHttpResponseCall
 
 void HttpClient_Apple::CancelRequestAsync(const std::string& id)
 {
+    bool erased = false;
     // Hold the requests mutex across Cancel(): Cancel() only flips the per-request
     // flag and cancels the NSURLSession task, and never completes synchronously.
     // That lets the mutex pin the raw request lifetime while we touch it. A request
     // that has never started has no callback capable of removing it, so retire it
     // here; a later SendAsync still observes its cancel flag and delivers Aborted.
-    std::lock_guard<std::mutex> lock(m_requestsMtx);
-    auto it = m_requests.find(id);
-    if (it != m_requests.cend())
     {
-        auto* request = static_cast<HttpRequestApple*>(it->second);
-        if (request != nullptr)
+        std::lock_guard<std::mutex> lock(m_requestsMtx);
+        auto it = m_requests.find(id);
+        if (it != m_requests.cend())
         {
-            LOG_TRACE("HTTP request=%p id=%s being aborted...", request, id.c_str());
-            if (request->Cancel())
+            auto* request = static_cast<HttpRequestApple*>(it->second);
+            if (request != nullptr)
             {
-                m_requests.erase(it);
+                LOG_TRACE("HTTP request=%p id=%s being aborted...", request, id.c_str());
+                if (request->Cancel())
+                {
+                    m_requests.erase(it);
+                    ++m_requestsGeneration;
+                    erased = true;
+                }
             }
         }
+    }
+    if (erased)
+    {
+        m_requestsCV.notify_all();
     }
 }
 
@@ -610,6 +619,7 @@ void HttpClient_Apple::CancelAllRequests()
     for (;;)
     {
         std::vector<std::string> ids;
+        uint64_t generation;
         {
             std::lock_guard<std::mutex> lock(m_requestsMtx);
             if (m_requests.empty())
@@ -620,6 +630,9 @@ void HttpClient_Apple::CancelAllRequests()
             {
                 ids.push_back(item.first);
             }
+            // Include registrations racing the cancellation pass, not just
+            // changes that happen after we start waiting.
+            generation = m_requestsGeneration;
         }
         for (const auto& id : ids)
         {
@@ -629,20 +642,43 @@ void HttpClient_Apple::CancelAllRequests()
         {
             return;
         }
-        PAL::sleep(100);
+
+        std::unique_lock<std::mutex> lock(m_requestsMtx);
+        if (m_requests.empty())
+        {
+            return;
+        }
+        m_requestsCV.wait(lock, [this, generation] {
+            return m_requests.empty() || m_requestsGeneration != generation;
+        });
     }
 }
 
 void HttpClient_Apple::Erase(IHttpRequest* req)
 {
-    std::lock_guard<std::mutex> lock(m_requestsMtx);
-    m_requests.erase(req->GetId());
+    bool erased = false;
+    {
+        std::lock_guard<std::mutex> lock(m_requestsMtx);
+        erased = m_requests.erase(req->GetId()) != 0;
+        if (erased)
+        {
+            ++m_requestsGeneration;
+        }
+    }
+    if (erased)
+    {
+        m_requestsCV.notify_all();
+    }
 }
 
 void HttpClient_Apple::Add(IHttpRequest* req)
 {
-    std::lock_guard<std::mutex> lock(m_requestsMtx);
-    m_requests[req->GetId()] = req;
+    {
+        std::lock_guard<std::mutex> lock(m_requestsMtx);
+        m_requests[req->GetId()] = req;
+        ++m_requestsGeneration;
+    }
+    m_requestsCV.notify_all();
 }
 
 } MAT_NS_END

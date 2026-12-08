@@ -24,6 +24,7 @@
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE || defined(APPLE_HTTP)
 #define MAT_TEST_APPLE_TRANSPORT 1
+#include "http/HttpClient_Apple.hpp"
 #endif
 #endif
 
@@ -708,6 +709,40 @@ TEST_F(HttpClientTests, CancelAllReturnsWithUnsentRequest)
     EXPECT_FALSE(_responseCv.wait_for(lock, std::chrono::milliseconds(250),
                                       [this]()
                                       { return _responses.size() > 1; }));
+}
+
+TEST_F(HttpClientTests, CancelAllIncludesUnsentRequestRegisteredDuringCancellation)
+{
+    class RegisteringClient : public HttpClient_Apple
+    {
+    public:
+        void CancelRequestAsync(const std::string& id) override
+        {
+            HttpClient_Apple::CancelRequestAsync(id);
+            if (!registered.exchange(true))
+            {
+                lateRequest.reset(CreateRequest());
+            }
+        }
+
+    private:
+        std::atomic<bool> registered{false};
+        std::unique_ptr<IHttpRequest> lateRequest;
+    };
+
+    RegisteringClient client;
+    std::unique_ptr<IHttpRequest> request(client.CreateRequest());
+    auto cancel = std::async(std::launch::async, [&client]() {
+        client.CancelAllRequests();
+    });
+    const auto status = cancel.wait_for(std::chrono::seconds(5));
+    // Unstick the old implementation so a regression reports instead of hanging.
+    if (status != std::future_status::ready)
+    {
+        client.CancelAllRequests();
+    }
+    cancel.get();
+    EXPECT_EQ(status, std::future_status::ready);
 }
 
 #endif

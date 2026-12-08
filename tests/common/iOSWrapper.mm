@@ -48,12 +48,16 @@ private:
     NSArray *args = [[NSProcessInfo processInfo] arguments];
     
     int argc = static_cast<int>([args count]);
+    std::vector<std::vector<char>> argStorage;
     std::vector<char*> argVector;
+    argStorage.reserve(argc);
+    argVector.reserve(argc + 1);
     for (NSString *arg in args) {
-        char value[static_cast<size_t>([arg length])];
-        strcpy(value, [arg UTF8String]);
-        argVector.push_back(value);
+        const char* value = [arg UTF8String];
+        argStorage.emplace_back(value, value + strlen(value) + 1);
+        argVector.push_back(argStorage.back().data());
     }
+    argVector.push_back(nullptr);
 
     ::testing::InitGoogleMock(&argc, argVector.data());
     TestStatusLogger* logger = new TestStatusLogger(self);
