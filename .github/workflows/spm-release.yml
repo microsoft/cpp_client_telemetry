@@ -52,6 +52,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Test hosted and local manifest selection
         run: python3 tests/apple/test-spm-package.py
       - name: Build Swift wrapper against the official release
@@ -101,6 +103,7 @@ jobs:
         with:
           ref: ${{ steps.ver.outputs.tag }}
           fetch-depth: 0
+          # Keep the checkout token: this job pushes the SPM tag to origin.
           # The private lib/modules submodule is intentionally NOT fetched; the
           # xcframework ships the core SDK + Obj-C wrappers, matching the vcpkg
           # port (the optional modules are excluded there too).
