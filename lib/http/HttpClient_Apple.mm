@@ -580,7 +580,6 @@ void HttpClient_Apple::SendRequestAsync(IHttpRequest* request, IHttpResponseCall
 
 void HttpClient_Apple::CancelRequestAsync(const std::string& id)
 {
-    bool erased = false;
     // Hold the requests mutex across Cancel(): Cancel() only flips the per-request
     // flag and cancels the NSURLSession task, and never completes synchronously.
     // That lets the mutex pin the raw request lifetime while we touch it. A request
@@ -599,14 +598,10 @@ void HttpClient_Apple::CancelRequestAsync(const std::string& id)
                 {
                     m_requests.erase(it);
                     ++m_requestsGeneration;
-                    erased = true;
+                    m_requestsCV.notify_all();
                 }
             }
         }
-    }
-    if (erased)
-    {
-        m_requestsCV.notify_all();
     }
 }
 
@@ -656,28 +651,21 @@ void HttpClient_Apple::CancelAllRequests()
 
 void HttpClient_Apple::Erase(IHttpRequest* req)
 {
-    bool erased = false;
+    std::lock_guard<std::mutex> lock(m_requestsMtx);
+    if (m_requests.erase(req->GetId()) != 0)
     {
-        std::lock_guard<std::mutex> lock(m_requestsMtx);
-        erased = m_requests.erase(req->GetId()) != 0;
-        if (erased)
-        {
-            ++m_requestsGeneration;
-        }
-    }
-    if (erased)
-    {
+        ++m_requestsGeneration;
+        // A drain waiter may destroy the client as soon as it sees an empty
+        // map, so finish notifying before releasing the lifetime barrier.
         m_requestsCV.notify_all();
     }
 }
 
 void HttpClient_Apple::Add(IHttpRequest* req)
 {
-    {
-        std::lock_guard<std::mutex> lock(m_requestsMtx);
-        m_requests[req->GetId()] = req;
-        ++m_requestsGeneration;
-    }
+    std::lock_guard<std::mutex> lock(m_requestsMtx);
+    m_requests[req->GetId()] = req;
+    ++m_requestsGeneration;
     m_requestsCV.notify_all();
 }
 
