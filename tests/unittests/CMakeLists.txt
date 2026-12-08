@@ -153,6 +153,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # HttpClientCurlTests interposes getaddrinfo() and forwards via dlsym().
   target_link_libraries(UnitTests PRIVATE ${CMAKE_DL_LIBS})
 endif()
+if(TARGET matsdk_curl_dependency)
+  # HttpClientCurlTests includes curl headers; mat links curl privately.
+  target_link_libraries(UnitTests PRIVATE matsdk_curl_dependency)
+endif()
 if(NOT MATSDK_SQLITE_PROVIDER_RESOLVED STREQUAL "NONE")
   target_link_libraries(UnitTests PRIVATE SQLite3::SQLite3)
 endif()
@@ -171,7 +175,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND MATSDK_CURL_PROVIDER_UPPER STREQUAL "F
     curl-module-unload-module.cpp
   )
   target_include_directories(CurlModuleUnloadModule PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-  target_link_libraries(CurlModuleUnloadModule PRIVATE matsdk_test_config mat)
+  # The module includes HttpClient_Curl.hpp, so it needs the fetched curl headers.
+  target_link_libraries(CurlModuleUnloadModule PRIVATE matsdk_test_config mat matsdk_curl_dependency)
   set_target_properties(CurlModuleUnloadModule PROPERTIES PREFIX "")
 
   add_executable(CurlModuleUnloadTest
