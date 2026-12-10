@@ -71,7 +71,7 @@ TEST_F(HttpRequestEncoderTests, SetsAllParameters)
     EXPECT_THAT(req->m_id, Eq("HttpRequestEncoderTests"));
     EXPECT_THAT(req->m_method, Eq("POST"));
     EXPECT_THAT(req->m_url, Eq("https://mobile.events.data.microsoft.com/OneCollector/1.0/"));
-    EXPECT_THAT(req->m_headers, Contains(Pair("Expect", "100-continue")));
+    EXPECT_THAT(req->m_headers, Not(Contains(Key("Expect"))));
     EXPECT_THAT(req->m_headers, Contains(Pair("SDK-Version", PAL::getSdkVersion())));
     EXPECT_THAT(req->m_headers, Contains(Pair("Client-Id", "NO_AUTH")));
     EXPECT_THAT(req->m_headers, Contains(Pair("Content-Type", "application/bond-compact-binary")));
