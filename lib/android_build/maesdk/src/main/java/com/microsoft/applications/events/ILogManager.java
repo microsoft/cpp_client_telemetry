@@ -7,6 +7,13 @@ package com.microsoft.applications.events;
 import java.util.Date;
 import java.util.UUID;
 
+/**
+ * An instance telemetry manager.
+ *
+ * <p>Coordinate shutdown with application callers. Finish logging calls before teardown.
+ * Cleanup remains possible until close; stop using loggers, contexts and native pointers
+ * before the final close. Do not close or tear down a manager from one of its callbacks.
+ */
 public interface ILogManager extends AutoCloseable {
 
   public ILogger getLogger(String token, String source, String scope);
@@ -14,10 +21,21 @@ public interface ILogManager extends AutoCloseable {
   public ILogConfiguration getLogConfigurationCopy();
 
   /**
-   * Flushes pending telemetry and tears down this LogManager.
+   * Closes this manager handle.
    *
-   * <p>Stops the telemetry pipeline before releasing registered data viewers, so no viewer
-   * callback is left outstanding and a separate {@link #close} is not needed to release them.
+   * @throws IllegalStateException if native cleanup or release fails
+   */
+  @Override
+  public void close() throws Exception;
+
+  /**
+   * Tears down the telemetry pipeline and releases this handle's registered data viewers.
+   *
+   * <p>Teardown stops the pipeline for all handles sharing this manager. For named exclusive
+   * managers from {@link LogManagerProvider}, the last explicit {@code close()} after teardown
+   * releases the native manager. Teardown itself keeps handles available for cleanup.
+   *
+   * @throws IllegalStateException if native teardown fails
    */
   public void flushAndTeardown();
 

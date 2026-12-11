@@ -9,6 +9,15 @@ import java.util.Date;
 import java.util.UUID;
 
 public class LogManagerProvider {
+  /**
+   * Creates or borrows a manager with the configured factory identity.
+   *
+   * <p>For a non-empty factory name with no host, the last Java handle's {@code close()} releases
+   * the native manager if {@code flushAndTeardown()} was called first. Teardown keeps handles
+   * available for cleanup until close; recreating the manager requires closing all old handles.
+   * Without teardown, {@code close()} only releases this Java handle.
+   * These identities must not also be owned by native callers or the static {@link LogManager}.
+   */
   public static ILogManager createLogManager(ILogConfiguration config) {
     return new LogManagerImpl(nativeCreateLogManager(config));
   }
@@ -45,17 +54,23 @@ public class LogManagerProvider {
 
     @Override
     public void close() {
-      nativeClose(nativeLogManager);
+      Status status = Status.getEnum(nativeClose(nativeLogManager));
+      if (status != Status.SUCCESS) {
+        throw new IllegalStateException("Failed to close LogManager: " + status);
+      }
       nativeLogManager = -1;
     }
 
-    protected native void nativeClose(long nativeLogManager);
+    protected native int nativeClose(long nativeLogManager);
 
-    protected native void nativeFlushAndTeardown(long nativeLogManager);
+    protected native int nativeFlushAndTeardown(long nativeLogManager);
 
     @Override
     public void flushAndTeardown() {
-      nativeFlushAndTeardown(nativeLogManager);
+      Status status = Status.getEnum(nativeFlushAndTeardown(nativeLogManager));
+      if (status != Status.SUCCESS) {
+        throw new IllegalStateException("Failed to tear down LogManager: " + status);
+      }
     }
 
     protected native int nativeFlush(long nativeLogManager);

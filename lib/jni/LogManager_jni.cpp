@@ -875,10 +875,9 @@ namespace
         std::shared_ptr<DefaultDataViewer> ddv;
         std::mutex javaDataViewersMutex;
         std::unordered_map<std::string, std::shared_ptr<JavaDataViewerProxy>> javaDataViewers;
-        // Set once the viewers have been released, by either close() or the terminal
-        // flushAndTeardown(). Registration is refused from then on: teardown deliberately leaves
-        // manager non-null, so the manager pointer alone is no longer a liveness check.
+        // Refuse viewer registrations after cleanup, even while the native manager remains available.
         bool viewersClosed = false;
+        bool releaseAfterTeardown = false;
     };
 #else
     struct ManagerAndConfig
@@ -889,11 +888,13 @@ namespace
         std::unordered_map<std::string, std::shared_ptr<JavaDataViewerProxy>> javaDataViewers;
         // See the HAS_DDV definition above.
         bool viewersClosed = false;
+        bool releaseAfterTeardown = false;
     };
 #endif
 
     using MCVector = std::vector<std::unique_ptr<ManagerAndConfig>>;
 
+    // Native managers reference their original configuration, even after that Java handle closes.
     static MCVector jniManagers;
     static std::mutex jniManagersMutex;
 
@@ -908,16 +909,44 @@ namespace
         return jniManagers[nativeLogManager].get();
     }
 
-    // retireManager distinguishes the two callers: close() retires the handle, flushAndTeardown()
-    // does not. Both close registration permanently via viewersClosed - neither call has a
-    // counterpart that revives the manager, and leaving registration open after teardown would
-    // let a viewer be added after this final cleanup pass and leak its JNI global reference, and
-    // the Java object graph behind it, until close() or process exit.
+    /// <summary>
+    /// Returns true when CFG_STR_FACTORY_NAME is nonempty and CFG_STR_FACTORY_HOST
+    /// in CFG_MAP_FACTORY_CONFIG is absent or empty.
+    /// Selects the native release path after explicit teardown, but does not imply sole
+    /// ownership: multiple Java handles can still borrow the same named manager.
+    /// </summary>
+    bool hasFactoryNameWithoutHost(ILogConfiguration& config)
+    {
+        if (!config.HasConfig(CFG_STR_FACTORY_NAME))
+        {
+            return false;
+        }
+        const char* name = config[CFG_STR_FACTORY_NAME];
+        if (name == nullptr || *name == '\0')
+        {
+            return false;
+        }
+        if (config.HasConfig(CFG_MAP_FACTORY_CONFIG))
+        {
+            auto factoryConfig = config[CFG_MAP_FACTORY_CONFIG];
+            if (factoryConfig.type == Variant::TYPE_OBJ)
+            {
+                const char* host = factoryConfig[CFG_STR_FACTORY_HOST];
+                return host == nullptr || *host == '\0';
+            }
+        }
+        return true;
+    }
+
+    // retireManager controls whether viewer cleanup also retires this Java handle. close()
+    // retires it; flushAndTeardown() keeps it available for cleanup operations until close().
+    // Both callers permanently close registration via viewersClosed so a new viewer cannot
+    // retain JNI global references after this cleanup pass.
     //
-    // Both flags are set inside the javaDataViewersMutex critical section that hands off the
-    // viewer map, because nativeRegisterDataViewer checks them and inserts while holding only
-    // that lock. Updating them outside it would let a registration land between the handoff and
-    // the update, leaving a viewer registered in the native collection with no bookkeeping entry.
+    // Set viewersClosed, perform any retirement, and hand off the viewer map inside the same
+    // javaDataViewersMutex critical section used by nativeRegisterDataViewer. Otherwise, a
+    // registration could land after the handoff and leave a native viewer without a
+    // bookkeeping entry.
     void closeJavaDataViewers(ManagerAndConfig& managerAndConfig, bool retireManager)
     {
         ILogManager* manager;
@@ -1019,6 +1048,14 @@ Java_com_microsoft_applications_events_LogManagerProvider_nativeCreateLogManager
     if (status == status_t::STATUS_SUCCESS && !!mcPointer->manager)
     {
         std::lock_guard<std::mutex> lock(jniManagersMutex);
+        for (const auto& other : jniManagers)
+        {
+            if (other->manager == mcPointer->manager && other->releaseAfterTeardown)
+            {
+                mcPointer->releaseAfterTeardown = true;
+                break;
+            }
+        }
         n = jniManagers.size();
         jniManagers.emplace_back(std::move(mcPointer));
         return n;
@@ -1054,7 +1091,7 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
     return builder.mapTranslate(*vm);
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jint JNICALL
 Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_nativeClose(
     JNIEnv* env,
     jobject /* this */,
@@ -1063,12 +1100,64 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
     auto managerAndConfig = getManagerAndConfig(nativeLogManager);
     if (managerAndConfig == nullptr)
     {
-        return;
+        return STATUS_SUCCESS;
     }
 
-    // The ManagerAndConfig survives until the static jniManagers array is destroyed. Retiring the
-    // manager is what makes every other native entry point on this LogManager fail or no-op.
-    closeJavaDataViewers(*managerAndConfig, /* retireManager */ true);
+    MATSDK_TRY
+    {
+        ILogManager* manager = nullptr;
+        bool release = false;
+        {
+            std::lock_guard<std::mutex> lock(jniManagersMutex);
+            manager = managerAndConfig->manager;
+            if (manager == nullptr)
+            {
+                return STATUS_SUCCESS;
+            }
+            release = managerAndConfig->releaseAfterTeardown;
+            if (release)
+            {
+                for (const auto& other : jniManagers)
+                {
+                    if (other.get() != managerAndConfig && other->manager == manager)
+                    {
+                        release = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (release)
+        {
+            closeJavaDataViewers(*managerAndConfig, /* retireManager */ false);
+            auto result = MAT::LogManagerProvider::Release(managerAndConfig->config);
+            if (result != STATUS_SUCCESS)
+            {
+                return result;
+            }
+            std::lock_guard<std::mutex> lock(jniManagersMutex);
+            managerAndConfig->manager = nullptr;
+            return STATUS_SUCCESS;
+        }
+        closeJavaDataViewers(*managerAndConfig, /* retireManager */ true);
+        return STATUS_SUCCESS;
+    }
+#if HAVE_EXCEPTIONS
+    catch (const std::exception& exception)
+    {
+        if (!env->ExceptionCheck())
+        {
+            auto exceptionClass = env->FindClass("java/lang/IllegalStateException");
+            if (exceptionClass != nullptr)
+            {
+                std::string message = std::string("Failed to close LogManager: ") + exception.what();
+                env->ThrowNew(exceptionClass, message.c_str());
+                env->DeleteLocalRef(exceptionClass);
+            }
+        }
+        return STATUS_EFAIL;
+    }
+#endif
 }
 
 extern "C" JNIEXPORT jobject JNICALL
@@ -1114,10 +1203,7 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
         env->ExceptionDescribe();
         return 0;
     }
-    // Capture the manager under the lock rather than dereferencing the ManagerAndConfig later:
-    // close() retires it while the Java handle stays usable, so an unguarded
-    // mc->manager->GetLogger() would fault. Returning 0 here surfaces as the
-    // NullPointerException that LogManagerImpl.getLogger() already raises for a null handle.
+    // Return 0 for closed handles so Java getLogger() reports a null native logger.
     ILogManager* manager = nullptr;
     {
         std::lock_guard<std::mutex> lock(jniManagersMutex);
@@ -1156,35 +1242,64 @@ static ILogManager* getLogManager(jlong nativeLogManager)
     return jniManagers[nativeLogManager]->manager;
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jint JNICALL
 Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_nativeFlushAndTeardown(
     JNIEnv* env,
     jobject thiz,
     jlong nativeLogManager)
 {
+    auto managerAndConfig = getManagerAndConfig(nativeLogManager);
     auto logManager = getLogManager(nativeLogManager);
     if (!logManager)
     {
-        return;
+        return STATUS_SUCCESS;
     }
-    logManager->FlushAndTeardown();
-
-    // FlushAndTeardown is terminal: LogManagerImpl sets m_alive to false and GetLogger() returns
-    // nullptr from then on, and nothing sets it back, so no further viewer callback can occur.
-    // It does not unregister data viewers, so without this the proxies stay in the native
-    // collection and in the javaDataViewers map, and their JNI global references pin the
-    // application's IDataViewer objects - and everything those reference - until close() or
-    // process exit. Release them here as well; closeJavaDataViewers swaps out its bookkeeping
-    // under the lock and closes registration permanently, so no viewer can be added after this
-    // pass and a later close() finds nothing left to do. retireManager is false because teardown
-    // must not retire the handle - doing so would make the still-open Java LogManager hand out a
-    // SemanticContext wrapping pointer 0 and would silently skip RemoveEventListener. Ordered
-    // after the teardown so viewers still observe packets from the final flush.
-    auto managerAndConfig = getManagerAndConfig(nativeLogManager);
-    if (managerAndConfig != nullptr)
+    MATSDK_TRY
     {
-        closeJavaDataViewers(*managerAndConfig, /* retireManager */ false);
+        logManager->FlushAndTeardown();
+        if (managerAndConfig != nullptr)
+        {
+            // Native FlushAndTeardown is terminal: m_alive becomes false and GetLogger()
+            // returns nullptr. It does not unregister this handle's Java data viewers.
+            // Clean them up after teardown so they can observe the final flush, then release
+            // their JNI global references rather than pin application objects until close()
+            // or process exit. closeJavaDataViewers closes registration and hands off the
+            // viewer map under javaDataViewersMutex.
+            //
+            // Keep the native pointer so semantic-context access and listener removal remain
+            // available until close(). Only the last explicit close after teardown releases
+            // a named manager.
+            closeJavaDataViewers(*managerAndConfig, /* retireManager */ false);
+            if (hasFactoryNameWithoutHost(managerAndConfig->config))
+            {
+                std::lock_guard<std::mutex> lock(jniManagersMutex);
+                for (const auto& other : jniManagers)
+                {
+                    if (other->manager == logManager)
+                    {
+                        other->releaseAfterTeardown = true;
+                    }
+                }
+            }
+        }
+        return STATUS_SUCCESS;
     }
+#if HAVE_EXCEPTIONS
+    catch (const std::exception& exception)
+    {
+        if (!env->ExceptionCheck())
+        {
+            auto exceptionClass = env->FindClass("java/lang/IllegalStateException");
+            if (exceptionClass != nullptr)
+            {
+                std::string message = std::string("Failed to tear down LogManager: ") + exception.what();
+                env->ThrowNew(exceptionClass, message.c_str());
+                env->DeleteLocalRef(exceptionClass);
+            }
+        }
+        return STATUS_EFAIL;
+    }
+#endif
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -1676,10 +1791,9 @@ Java_com_microsoft_applications_events_LogManagerProvider_00024LogManagerImpl_na
         return false;
     }
 
-    // Capture the manager once under javaDataViewersMutex. closeJavaDataViewers sets viewersClosed
-    // and swaps the map while holding that same lock, so this check and the registration below
-    // cannot interleave with a close() or a flushAndTeardown(). viewersClosed, not the manager
-    // pointer, is the liveness check: teardown leaves the manager non-null on purpose.
+    // javaDataViewersMutex serializes this check and registration with closeJavaDataViewers.
+    // Check viewersClosed as well as the manager pointer: default/shared teardown and deferred
+    // named-manager release can leave the pointer non-null after viewer cleanup.
     std::lock_guard<std::mutex> lock(manager_and_config->javaDataViewersMutex);
     ILogManager* manager = manager_and_config->manager;
     if (manager == nullptr ||
