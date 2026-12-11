@@ -1,0 +1,281 @@
+name: SPM release publish
+
+# On a published SDK release, build MATTelemetry.xcframework, upload it to the
+# GitHub Release, and publish a 3-component SemVer tag for Swift Package Manager
+# whose Package.swift binaryTarget points at the uploaded artifact + checksum.
+#
+# Why a separate tag: the SDK's own release tags are 4-component (vX.Y.Z.W),
+# which is NOT valid SemVer, so Swift Package Manager ignores them. This derives
+# a 3-component tag (X.Y.Z) from the same release that SPM can resolve.
+# Only one build per 3-component version can publish: a later vX.Y.Z.W hotfix
+# with the same X.Y.Z maps to the existing SPM tag and is skipped/unsupported
+# unless this mapping changes.
+#
+# Prerequisites:
+#   * The root Package.swift (the SPM manifest) must exist at the release tag
+#     (i.e. this prototype merged to main before the release is cut).
+#   * Uses the default GITHUB_TOKEN (needs contents: write). No extra secrets.
+
+on:
+  workflow_run:
+    workflows: ["SPM release build"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  # Serialize all SPM publications because different vX.Y.Z.W releases can map
+  # to the same X.Y.Z tag and release asset.
+  group: spm-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish SPM xcframework + tag
+    if: >-
+      ${{
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      }}
+    runs-on: macos-15
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spm-release-${{ github.event.workflow_run.id }}
+          path: ${{ runner.temp }}/spm-out
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Read and validate publication metadata
+        id: meta
+        run: |
+          set -euo pipefail
+
+          python3 - "$RUNNER_TEMP/spm-out/metadata" "$GITHUB_OUTPUT" <<'PY'
+          import re
+          import sys
+
+          values = {}
+          with open(sys.argv[1], encoding="utf-8") as f:
+              for line in f:
+                  key, value = line.rstrip("\n").split("=", 1)
+                  if key not in {"RELEASE_TAG", "SPM_VERSION", "CHECKSUM"}:
+                      raise SystemExit(f"Unexpected metadata key: {key}")
+                  if key in values:
+                      raise SystemExit(f"Duplicate metadata key: {key}")
+                  values[key] = value
+
+          tag = values.get("RELEASE_TAG", "")
+          version = values.get("SPM_VERSION", "")
+          checksum = values.get("CHECKSUM", "")
+
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", tag):
+              raise SystemExit("Invalid release tag")
+          if version != tag[1:].rsplit(".", 1)[0]:
+              raise SystemExit("Invalid SPM version")
+          if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+              raise SystemExit("Invalid SHA-256 checksum")
+
+          with open(sys.argv[2], "a", encoding="utf-8") as f:
+              f.write(f"tag={tag}\n")
+              f.write(f"spm_version={version}\n")
+              f.write(f"checksum={checksum}\n")
+          PY
+
+      - name: Verify publication metadata
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          SPM_VERSION: ${{ steps.meta.outputs.spm_version }}
+        run: |
+          set -euo pipefail
+
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Invalid release tag."
+            exit 1
+          fi
+
+          expected="${RELEASE_TAG#v}"
+          expected="${expected%.*}"
+
+          if [ "$SPM_VERSION" != "$expected" ]; then
+            echo "::error::SPM version does not match release tag."
+            exit 1
+          fi
+
+      - name: Checkout the release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+          # SwiftPM's tag must omit private optional modules and googletest.
+          submodules: false
+
+      - name: Verify release checkout
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          tag_commit="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          checkout_commit="$(git rev-parse HEAD)"
+
+          if [[ "$tag_commit" != "$checkout_commit" ]]; then
+            echo "::error::Checked-out commit does not match release tag."
+            exit 1
+          fi
+
+      - name: Skip if this SPM version is already published
+        id: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPM_VERSION: ${{ steps.meta.outputs.spm_version }}
+        run: |
+          set -euo pipefail
+
+          # Distinguish "tag exists" (0) from "connected, no such tag" (2)
+          # from a transport/auth error (other). Fail closed.
+          rc=0
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            ls-remote --exit-code --tags origin "refs/tags/$SPM_VERSION" \
+            >/dev/null 2>&1 || rc=$?
+
+          unset AUTH
+          if [ "$rc" -eq 0 ]; then
+            echo "::notice::SPM tag $SPM_VERSION already exists; leaving its published artifact and checksum untouched."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 2 ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not determine whether SPM tag $SPM_VERSION is already published (git ls-remote exit $rc); refusing to risk clobbering a published asset."
+            exit 1
+          fi
+
+      - name: Upload xcframework to the release
+        if: ${{ steps.pub.outputs.published != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/spm-out/MATTelemetry.xcframework.zip" \
+            --clobber
+
+      - name: Point Package.swift at the released artifact
+        if: ${{ steps.pub.outputs.published != 'true' }}
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          CHECKSUM: ${{ steps.meta.outputs.checksum }}
+        run: |
+          set -euo pipefail
+
+          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/MATTelemetry.xcframework.zip"
+
+          python3 - "$ASSET_URL" "$CHECKSUM" <<'PY'
+          import re, sys
+
+          url, checksum = sys.argv[1], sys.argv[2]
+          path = "Package.swift"
+          src = open(path).read()
+
+          repl = (
+              '.binaryTarget(\n'
+              '            name: "MATTelemetry",\n'
+              f'            url: "{url}",\n'
+              f'            checksum: "{checksum}")'
+          )
+
+          out, count = re.subn(
+              r'\.binaryTarget\(\s*name:\s*"MATTelemetry",\s*url:\s*"[^"]*",\s*checksum:\s*"[^"]*"\s*\)',
+              repl, src)
+
+          assert count == 1, "Expected exactly one hosted MATTelemetry binary target"
+          open(path, "w").write(out)
+          PY
+
+      - name: Create submodule-free SPM tag candidate
+        if: ${{ steps.pub.outputs.published != 'true' }}
+        env:
+          SPM_VERSION: ${{ steps.meta.outputs.spm_version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # SwiftPM recursively fetches every submodule in a package checkout.
+          # Neither the private optional modules nor googletest is needed by the
+          # released binary/source package, so the SPM-only tag must omit both.
+          git rm -f .gitmodules lib/modules third_party/googletest
+          git add Package.swift tools/apple/MATTelemetryAvailability.json
+
+          git commit -m "[spm] $SPM_VERSION: pin xcframework url + checksum"
+
+          if git ls-files --stage | grep -q '^160000 '; then
+            echo "::error::SPM tag candidate still contains a git submodule."
+            exit 1
+          fi
+
+          git tag -a "$SPM_VERSION" \
+            -m "Swift Package Manager release $SPM_VERSION (from $RELEASE_TAG)"
+
+      - name: Validate clean package resolution
+        if: ${{ steps.pub.outputs.published != 'true' }}
+        env:
+          SPM_VERSION: ${{ steps.meta.outputs.spm_version }}
+        run: |
+          set -euo pipefail
+
+          SPM_REPO="$RUNNER_TEMP/cpp_client_telemetry.git"
+          CONSUMER="$RUNNER_TEMP/MATTelemetrySPMSmoke"
+
+          git clone --bare --no-local . "$SPM_REPO"
+          mkdir -p "$CONSUMER/Sources/Smoke"
+
+          cat > "$CONSUMER/Package.swift" <<EOF
+          // swift-tools-version: 5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "MATTelemetrySPMSmoke",
+              platforms: [.macOS(.v10_15)],
+              dependencies: [
+                  .package(url: "file://$SPM_REPO", exact: "$SPM_VERSION"),
+              ],
+              targets: [
+                  .executableTarget(
+                      name: "Smoke",
+                      dependencies: [
+                          .product(name: "OneDSSwift", package: "cpp_client_telemetry"),
+                      ]),
+              ])
+          EOF
+
+          printf '%s\n' 'import OneDSSwift' > "$CONSUMER/Sources/Smoke/main.swift"
+          swift build --package-path "$CONSUMER"
+
+      - name: Push the 3-component SPM tag
+        if: ${{ steps.pub.outputs.published != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPM_VERSION: ${{ steps.meta.outputs.spm_version }}
+        run: |
+          set -euo pipefail
+
+          # Supply authentication for this push only. Do not persist credentials
+          # in the checkout or write the token into the Git remote URL.
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" \
+            push origin "refs/tags/$SPM_VERSION"
+
+          unset AUTH
+          echo "Published SPM tag $SPM_VERSION"
