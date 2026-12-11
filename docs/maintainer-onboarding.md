@@ -42,6 +42,8 @@ cd cpp_client_telemetry
 git submodule update --init --checkout lib/modules
 ```
 
+Also rerun this command after updating the SDK, or explicitly opt in to submodule.lib/modules.update=checkout in your local clone to ensure the latest modules are checked out. Private packaging automation should verify that the checked-out commit matches the SDK gitlink.
+
 The [modules repository](https://github.com/microsoft/cpp_client_telemetry_modules)
 requires a GitHub account with access to that repository. See the
 [Microsoft everyone team](https://github.com/orgs/microsoft/teams/everyone) for
