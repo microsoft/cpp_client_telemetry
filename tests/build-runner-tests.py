@@ -124,6 +124,13 @@ class BuildRunnerTests(unittest.TestCase):
         self.assertIn("first-finished", calls)
         self.assertIn("second-finished", calls)
 
+    def test_child_selection_does_not_depend_on_mkdir(self):
+        self.write_script("bin/mkdir", "exit 0\n")
+        result, calls = self.run_runner(SECOND_RESULT="26")
+        self.assertEqual(result.returncode, 26, result.stdout + result.stderr)
+        self.assertIn("first-finished", calls)
+        self.assertIn("second-finished", calls)
+
 
 if __name__ == "__main__":
     unittest.main()
