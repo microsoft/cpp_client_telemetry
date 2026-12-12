@@ -218,7 +218,8 @@ namespace MAT_NS_BEGIN
         else
         {
             std::string filename = (const char*)m_logConfiguration[CFG_STR_CACHE_FILE_PATH];
-            if (filename.find(PATH_SEPARATOR_CHAR) == std::string::npos)
+            // ":memory:" names SQLite's private in-memory database, not a temp-relative file.
+            if (filename != ":memory:" && filename.find(PATH_SEPARATOR_CHAR) == std::string::npos)
             {
                 cacheFilePath += filename;
                 m_logConfiguration[CFG_STR_CACHE_FILE_PATH] = cacheFilePath;
@@ -381,7 +382,7 @@ namespace MAT_NS_BEGIN
     {
         MATSDK_TRY
         {
-            FlushAndTeardown();
+            FlushAndTeardownWithStatus();
         }
 #if HAVE_EXCEPTIONS
         MATSDK_CATCH(const std::exception& e)
@@ -412,6 +413,50 @@ namespace MAT_NS_BEGIN
     }
 
     void LogManagerImpl::FlushAndTeardown()
+    {
+        // Incomplete persistence stays retryable through Release() and the C API status;
+        // this void API must not turn it into an exception at caller shutdown.
+        if (!FlushAndTeardownWithStatus())
+        {
+            LOG_WARN("Log manager teardown did not complete; queued records remain pending");
+        }
+    }
+
+    bool LogManagerImpl::FlushAndTeardownWithStatus()
+    {
+        while (!BeginTeardown())
+        {
+            // Match the old serialized teardown: later callers wait, then observe the result.
+            if (!WaitForConcurrentTeardown())
+            {
+                return false;
+            }
+        }
+        struct ResetOnExit
+        {
+            LogManagerImpl& manager;
+            ~ResetOnExit() { manager.EndTeardown(); }
+        } reset{*this};
+#if HAVE_EXCEPTIONS
+        try
+        {
+            return CompleteTeardown();
+        }
+        catch (...)
+        {
+            // Storage that could not persist stays retryable; other failures still propagate.
+            if (m_storageShutdownPending)
+            {
+                return false;
+            }
+            throw;
+        }
+#else
+        return CompleteTeardown();
+#endif
+    }
+
+    bool LogManagerImpl::CompleteTeardown()
     {
         PauseActivity();
         WaitPause();
@@ -449,7 +494,41 @@ namespace MAT_NS_BEGIN
 
             if (m_isSystemStarted && m_system)
             {
-                m_system->stop();
+#if HAVE_EXCEPTIONS
+                if (m_systemStopFailure)
+                {
+                    std::rethrow_exception(m_systemStopFailure);
+                }
+#endif
+                MATSDK_TRY
+                {
+                    if (m_storageShutdownPending)
+                    {
+                        // The telemetry system already drained and stopped its upload pipeline.
+                        m_offlineStorage->Shutdown();
+                    }
+                    else
+                    {
+                        m_system->stop();
+                    }
+                }
+#if HAVE_EXCEPTIONS
+                MATSDK_CATCH(...)
+                {
+                    m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
+                    if (!m_storageShutdownPending)
+                    {
+                        // The system's one-shot stop failed before storage became retryable.
+                        m_systemStopFailure = std::current_exception();
+                    }
+                    throw;
+                }
+#endif
+                m_storageShutdownPending = m_offlineStorage && m_offlineStorage->IsShutdownPending();
+                if (m_storageShutdownPending)
+                {
+                    return false;
+                }
                 LOG_TRACE("Telemetry system stopped");
             }
             m_system = nullptr;
@@ -471,6 +550,7 @@ namespace MAT_NS_BEGIN
             LOG_INFO("Shutdown complete in %lld ms", shutTime);
         }
         m_alive = false;
+        return true;
     }
 
     status_t LogManagerImpl::Flush()
@@ -682,7 +762,7 @@ namespace MAT_NS_BEGIN
     {
         {
             LOCKGUARD(m_lock);
-            if (!m_alive)
+            if (!CanAcquireLease())
             {
                 return nullptr;
             }
@@ -695,7 +775,7 @@ namespace MAT_NS_BEGIN
         std::string hash = normalizedTenantToken + "/" + normalizedSource;
 
         LOCKGUARD(m_lock);
-        if (!m_alive)
+        if (!CanAcquireLease())
         {
             return nullptr;
         }

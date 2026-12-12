@@ -100,6 +100,19 @@ case "$APPLE_PLATFORM" in
 esac
 PRESET="${PLATFORM_PRESET}-$(echo "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')"
 
+BUILD_SIGNATURE="$SYS_NAME|$APPLE_PLATFORM|$APPLE_ARCH|$BUILD_TYPE|$DEPLOYMENT_TARGET"
+BUILD_SIGNATURE_FILE="$DIR/out/.matsdk-apple-build-signature"
+if [ -f "$DIR/out/CMakeCache.txt" ]; then
+  CACHED_BUILD_SIGNATURE=""
+  if [ -f "$BUILD_SIGNATURE_FILE" ]; then
+    CACHED_BUILD_SIGNATURE="$(cat "$BUILD_SIGNATURE_FILE")"
+  fi
+  if [ "$CACHED_BUILD_SIGNATURE" != "$BUILD_SIGNATURE" ]; then
+    echo "build-ios.sh: removing incompatible Apple CMake cache"
+    cmake -E remove_directory "$DIR/out"
+  fi
+fi
+
 cmake_args=(
   cmake --preset "$PRESET"
   "-DCMAKE_SYSTEM_NAME=$SYS_NAME"
@@ -123,6 +136,7 @@ if [ "$APPLE_PLATFORM" == "maccatalyst" ]; then
 fi
 matsdk_append_cmake_opts_to_cmake_args
 matsdk_run_logged_command "${cmake_args[@]}"
+printf '%s\n' "$BUILD_SIGNATURE" > "$BUILD_SIGNATURE_FILE"
 
 cmake --build --preset "$PRESET"
 if [ "${MATTELEMETRY_SKIP_PACKAGE:-}" != "1" ]; then

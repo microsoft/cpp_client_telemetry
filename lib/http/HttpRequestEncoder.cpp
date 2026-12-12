@@ -45,8 +45,6 @@ namespace MAT_NS_BEGIN {
 
         ctx->httpRequest->SetUrl(m_config.GetCollectorUrl());
 
-        ctx->httpRequest->GetHeaders().set("Expect", "100-continue");
-        
 #ifdef HAVE_MAT_EVT_TRACEID 
         ctx->httpRequest->GetHeaders().set("Trace-Id", ctx->traceId);
 #endif //HAVE_MAT_EVT_TRACEID 

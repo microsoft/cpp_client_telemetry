@@ -211,7 +211,8 @@ namespace MAT_NS_BEGIN
     static constexpr const char* const CFG_STR_SKIP_IKEY_REGISTRATION = "skipIKeyRegistration";
 
     /// <summary>
-    /// The maximum teardown time.
+    /// The maximum time, in seconds, teardown waits for uploads already in flight.
+    /// Teardown does not start new uploads; queued records stay in offline storage.
     /// </summary>
     static constexpr const char* const CFG_INT_MAX_TEARDOWN_TIME = "maxTeardownUploadTimeInSec";
 

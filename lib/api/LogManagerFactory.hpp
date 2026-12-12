@@ -12,6 +12,9 @@
 #include "NullObjects.hpp"
 
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -43,6 +46,16 @@ namespace MAT_NS_BEGIN {
         /// </summary>
         Registry exclusive;
 
+        using RegistryLock = std::unique_lock<std::recursive_mutex>;
+
+        static bool tryDestroy(ILogManager* instance, RegistryLock& lock,
+                               Registry* registry, std::string key);
+
+        bool releaseFrom(Registry& registry, Registry::iterator pool,
+                         const std::string& name, RegistryLock& lock);
+
+        bool releaseShared(const std::string& name, RegistryLock& lock);
+
     protected:
 
         LogManagerFactory();
@@ -51,7 +64,8 @@ namespace MAT_NS_BEGIN {
 
         const ILogManager* find(const std::string& name);
 
-        ILogManager* lease(ILogConfiguration& configuration);
+        ILogManager* lease(ILogConfiguration& configuration,
+                           const std::shared_ptr<ILogConfiguration>& owner = {});
 
         bool release(const std::string& name, const std::string& host);
 
@@ -73,10 +87,12 @@ namespace MAT_NS_BEGIN {
             // teardown call is unspecified -- if this were destroyed first,
             // Release() would walk already-freed std::map nodes (a downstream
             // consumer observed this as EXC_BAD_ACCESS in release() at process
-            // exit). Leaking one small, fixed-size object avoids the ordering
-            // hazard entirely; the OS reclaims it when the process exits.
-            static LogManagerFactory& impl = *new LogManagerFactory();
-            return impl;
+            // exit). Keep the factory alive without a destructor, like GetPAL().
+            // Static storage also avoids leaking a heap allocation every time
+            // an embedding shared library is unloaded and reloaded.
+            alignas(LogManagerFactory) static unsigned char storage[sizeof(LogManagerFactory)];
+            static LogManagerFactory* impl = ::new (storage) LogManagerFactory();
+            return *impl;
         }
 
     public:
@@ -88,7 +104,8 @@ namespace MAT_NS_BEGIN {
         /// </summary>
         /// <param name="configuration">Configuration settings to apply to the telemetry logging system.</param>
         /// <returns>An ILogManager telemetry logging system instance created with the specified configuration and HTTP Client.</returns>
-        static ILogManager* Create(ILogConfiguration& configuration);
+        static ILogManager* Create(ILogConfiguration& configuration,
+                                   const std::shared_ptr<ILogConfiguration>& owner = {});
 
         /// <summary>
         /// Destroys a ILogManager instance
@@ -124,6 +141,10 @@ namespace MAT_NS_BEGIN {
                 STATUS_EFAIL;
             return result;
         }
+
+        static ILogManager* GetOwned(const std::shared_ptr<ILogConfiguration>& configuration, status_t& status);
+
+        static bool CanAcquireLease(ILogManager* manager);
 
         static status_t Release(const char* module)
         {

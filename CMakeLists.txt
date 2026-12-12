@@ -228,7 +228,7 @@ if(TARGET SQLite::SQLite3 AND NOT TARGET SQLite3::SQLite3)
   matsdk_add_interface_dependency(SQLite3::SQLite3 SQLite::SQLite3)
 endif()
 if(MATSDK_SQLITE_PROVIDER_RESOLVED STREQUAL "SYSTEM" AND NOT TARGET SQLite3::SQLite3)
-  if(APPLE AND NOT MATSDK_USING_VCPKG)
+  if(APPLE)
     matsdk_add_apple_system_library(SQLite3::SQLite3 sqlite3)
     set(MATSDK_SQLITE_DEPENDENCY_KIND APPLE_SYSTEM)
   else()
@@ -253,7 +253,7 @@ if(MATSDK_SQLITE_PROVIDER_RESOLVED STREQUAL "SYSTEM" AND NOT TARGET SQLite3::SQL
 endif()
 
 if(MATSDK_ZLIB_PROVIDER_RESOLVED STREQUAL "SYSTEM" AND NOT TARGET ZLIB::ZLIB)
-  if(APPLE AND NOT MATSDK_USING_VCPKG)
+  if(APPLE)
     matsdk_add_apple_system_library(ZLIB::ZLIB z)
     set(MATSDK_ZLIB_DEPENDENCY_KIND APPLE_SYSTEM)
   else()
@@ -289,9 +289,10 @@ if(MATSDK_BUILD_UNIT_TESTS OR MATSDK_BUILD_FUNC_TESTS)
       set(BUILD_SHARED_LIBS OFF)
       add_subdirectory(third_party/googletest EXCLUDE_FROM_ALL)
       set(BUILD_SHARED_LIBS "${_matsdk_saved_build_shared_libs}")
-      # Checked-in iOS test projects consume these archive paths directly.
+      # Keep platform-specific archives in the build tree. The iOS test
+      # projects consume the default out/ build tree.
       set(_matsdk_gtest_archive_dir
-        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/googletest/build/lib")
+        "${CMAKE_CURRENT_BINARY_DIR}/third_party/googletest/build/lib")
       foreach(_matsdk_gtest_target IN ITEMS gtest gmock)
         set_target_properties(${_matsdk_gtest_target} PROPERTIES
           ARCHIVE_OUTPUT_DIRECTORY "${_matsdk_gtest_archive_dir}")

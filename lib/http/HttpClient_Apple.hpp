@@ -9,6 +9,8 @@
 #include "pal/PAL.hpp"
 #include "mat.h"
 
+#include <condition_variable>
+#include <cstdint>
 #include <string>
 
 namespace MAT_NS_BEGIN {
@@ -28,7 +30,9 @@ namespace MAT_NS_BEGIN {
 
     private:
         std::mutex m_requestsMtx;
+        std::condition_variable m_requestsCV;
         std::map<std::string, IHttpRequest*> m_requests;
+        uint64_t m_requestsGeneration = 0;
     };
 
 } MAT_NS_END

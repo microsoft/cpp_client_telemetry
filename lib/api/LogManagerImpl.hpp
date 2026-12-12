@@ -32,9 +32,12 @@
 #include "IDataInspector.hpp"
 #include "offline/LogSessionDataProvider.hpp"
 
+#include <atomic>
 #include <condition_variable>
+#include <exception>
 #include <mutex>
 #include <set>
+#include <thread>
 
 namespace MAT_NS_BEGIN
 {
@@ -131,6 +134,8 @@ namespace MAT_NS_BEGIN
 
     using LoggerMap = std::map<std::string, std::unique_ptr<Logger>>;
 
+    class OfflineStorageHandler;
+
     class DeadLoggers
     {
        public:
@@ -155,6 +160,7 @@ namespace MAT_NS_BEGIN
         virtual void Configure() final;
 
         virtual void FlushAndTeardown() final;
+        bool FlushAndTeardownWithStatus();
 
         virtual status_t Flush() final;
         virtual status_t UploadNow() final;
@@ -316,6 +322,7 @@ namespace MAT_NS_BEGIN
         MATSDK_LOG_DECL_COMPONENT_CLASS();
 
         static DeadLoggers s_deadLoggers;
+        std::shared_ptr<ILogConfiguration> m_logConfigurationOwner;
         std::recursive_mutex m_lock;
         LoggerMap m_loggers;
         ContextFieldsProvider m_context;
@@ -332,9 +339,13 @@ namespace MAT_NS_BEGIN
 
         AuthTokensController m_authTokensController;
 
-        std::unique_ptr<IOfflineStorage> m_offlineStorage;
+        std::unique_ptr<OfflineStorageHandler> m_offlineStorage;
         std::unique_ptr<LogSessionDataProvider> m_logSessionDataProvider;
         bool m_isSystemStarted{};
+        bool m_storageShutdownPending{};
+#if HAVE_EXCEPTIONS
+        std::exception_ptr m_systemStopFailure;
+#endif
         std::unique_ptr<ITelemetrySystem> m_system;
 
         bool m_alive;
@@ -358,6 +369,45 @@ namespace MAT_NS_BEGIN
             Paused
         };
         PauseState m_pause_state = PauseState::Active;
+
+       private:
+        friend class LogManagerFactory;
+        enum class TeardownState { Open, InProgress, Retiring };
+        bool BeginTeardown() noexcept
+        {
+            if (m_teardownState.exchange(TeardownState::InProgress) == TeardownState::InProgress)
+            {
+                return false;
+            }
+            m_teardownOwner = std::this_thread::get_id();
+            return true;
+        }
+        void EndTeardown() noexcept
+        {
+            {
+                std::lock_guard<std::mutex> lock(m_teardownMutex);
+                m_teardownOwner = std::thread::id();
+                m_teardownState = TeardownState::Retiring;
+            }
+            m_teardownCv.notify_all();
+        }
+        // Waits for another thread's teardown; returns false when this thread already owns it.
+        bool WaitForConcurrentTeardown()
+        {
+            std::unique_lock<std::mutex> lock(m_teardownMutex);
+            if (m_teardownOwner == std::this_thread::get_id())
+            {
+                return false;
+            }
+            m_teardownCv.wait(lock, [this] { return m_teardownState != TeardownState::InProgress; });
+            return true;
+        }
+        bool CanAcquireLease() const noexcept { return m_teardownState == TeardownState::Open; }
+        bool CompleteTeardown();
+        std::atomic<TeardownState> m_teardownState{TeardownState::Open};
+        std::atomic<std::thread::id> m_teardownOwner{};
+        std::mutex m_teardownMutex;
+        std::condition_variable m_teardownCv;
     };
 
 }

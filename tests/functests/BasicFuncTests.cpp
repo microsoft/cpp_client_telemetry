@@ -20,6 +20,7 @@
 #include "LogManager.hpp"
 
 #include "CompliantByDefaultFilterApi.hpp"
+#include "TransmitProfiles.hpp"
 
 #include <fstream>
 #include <atomic>
@@ -44,27 +45,31 @@ namespace PAL_NS_BEGIN
 
         static long GetPalRefCount()
         {
-            return PAL::GetPAL().m_palStarted.load();
+            auto& pal = PAL::GetPAL();
+            std::lock_guard<std::mutex> lock(pal.m_stateLock);
+            return static_cast<long>(pal.m_palStarted);
         };
 
         static std::shared_ptr<ITaskDispatcher> GetTaskDispatcher()
         {
-            return PAL::GetPAL().m_taskDispatcher;
+            auto& pal = PAL::GetPAL();
+            std::lock_guard<std::mutex> lock(pal.m_stateLock);
+            return pal.m_taskDispatcher;
         };
 
         static std::shared_ptr<ISystemInformation> GetSystemInformation()
         {
-            return PAL::GetPAL().m_SystemInformation;
+            return PAL::GetPAL().GetSystemInformation();
         }
 
         static std::shared_ptr<INetworkInformation> GetNetworkInformation()
         {
-            return PAL::GetPAL().m_NetworkInformation;
+            return PAL::GetPAL().GetNetworkInformation();
         }
 
         static std::shared_ptr<IDeviceInformation> GetDeviceInformation()
         {
-            return PAL::GetPAL().m_DeviceInformation;
+            return PAL::GetPAL().GetDeviceInformation();
         }
     };
 }
@@ -735,6 +740,19 @@ TEST_F(BasicFuncTests, sendSamePriorityNormalEvents)
     CleanStorage();
     Initialize();
 
+    const std::string testProfile = R"(
+        [
+            {
+                "name": "BasicFuncTestsFast",
+                "rules": [
+                    {"timers": [1, 1, 1]}
+                ]
+            }
+        ]
+    )";
+    ASSERT_TRUE(TransmitProfiles::load(testProfile));
+    ASSERT_EQ(LogManager::SetTransmitProfile("BasicFuncTestsFast"), STATUS_SUCCESS);
+
     EventProperties event("first_event");
     event.SetPriority(EventPriority_Normal);
     event.SetProperty("property", "value");
@@ -771,6 +789,23 @@ TEST_F(BasicFuncTests, sendSamePriorityNormalEvents)
     }
 
     FlushAndTeardown();
+    TransmitProfiles::reset();
+}
+
+TEST_F(BasicFuncTests, teardownDoesNotWaitForQueuedRecords)
+{
+    CleanStorage();
+    Initialize(5);
+    for (int i = 0; i < 50; i++)
+    {
+        logger->LogEvent("queued_event");
+    }
+    LogManager::Flush();
+
+    // Teardown cannot start uploads, so queued records must not consume the 5 s budget.
+    auto start = PAL::getMonotonicTimeMs();
+    LogManager::FlushAndTeardown();
+    EXPECT_LT(PAL::getMonotonicTimeMs() - start, 4000u);
 }
 
 TEST_F(BasicFuncTests, sendDifferentPriorityEvents)

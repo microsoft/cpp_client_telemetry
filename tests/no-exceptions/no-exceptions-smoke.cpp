@@ -5,12 +5,16 @@
 #include "LogConfiguration.hpp"
 #include "CorrelationVector.hpp"
 #include "TransmitProfiles.hpp"
+#include "config/RuntimeConfig_Default.hpp"
 #include "http/HttpResponseDecoder.hpp"
+#include "pal/PAL.hpp"
 #include "utils/ZlibUtils.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <new>
 
 #if HAVE_EXCEPTIONS
 #error This regression executable must be compiled without C++ exceptions.
@@ -19,9 +23,25 @@
 #error This regression executable requires JSON and zlib support.
 #endif
 
+namespace
+{
+    std::atomic<bool> failNextNothrowArrayAllocation {false};
+}
+
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
+{
+    if (failNextNothrowArrayAllocation.exchange(false))
+    {
+        return nullptr;
+    }
+    return ::operator new[](size);
+}
+
 namespace clienttelemetry {
     namespace data {
         namespace v3 {
+            bool Compress(const char*, size_t, char**, size_t&, bool);
+            bool Compress(const char*, size_t, char**, size_t&, bool, char* (*)(size_t));
             bool Expand(const char*, size_t, char**, size_t&, bool);
             bool Expand(const char*, size_t, char**, size_t&, bool, char* (*)(size_t));
         }
@@ -91,6 +111,22 @@ namespace
 
 int main()
 {
+    ILogConfiguration logConfiguration;
+    RuntimeConfig_Default runtimeConfiguration(logConfiguration);
+    PAL::PlatformAbstractionLayer pal;
+    pal.initialize(runtimeConfiguration);
+    pal.initialize(runtimeConfiguration);
+    check(pal.GetSystemInformation() && pal.GetDeviceInformation() && pal.GetNetworkInformation(),
+          "PAL initialization must publish all providers");
+#ifdef MATSDK_DISABLE_DEVICE_ID
+    check(pal.GetDeviceInformation()->GetDeviceId().empty(), "native device ID must remain disabled");
+#endif
+    pal.shutdown();
+    check(pal.GetSystemInformation() != nullptr, "PAL must retain providers until its final shutdown");
+    pal.shutdown();
+    check(!pal.GetSystemInformation() && !pal.GetDeviceInformation() && !pal.GetNetworkInformation(),
+          "PAL final shutdown must release its providers");
+
     const char* invalidConfigurations[] = {nullptr, "", "[", "not-json", "null", "1", "\"text\"", "[]", "[{}]"};
     for (const char* input : invalidConfigurations)
     {
@@ -151,6 +187,14 @@ int main()
           "oversized expansion must fail");
     check(output == nullptr && outputSize == 0, "failed expansion must clear outputs");
     char previousOutput = 0;
+    for (size_t length = 1; length < sizeof(uint32_t); ++length)
+    {
+        output = &previousOutput;
+        outputSize = 32;
+        check(!clienttelemetry::data::v3::Expand(invalidCompressed, length, &output, outputSize, true),
+              "short size prefix must fail");
+        check(output == nullptr && outputSize == 0, "short size prefix must clear outputs");
+    }
     output = &previousOutput;
     outputSize = 32;
     static size_t requestedSize = 0;
@@ -161,6 +205,30 @@ int main()
         }), "representable allocation failure must return false");
     check(requestedSize == 32, "failure injection must reach the allocator");
     check(output == nullptr && outputSize == 0, "allocation failure must clear an existing output and its length");
-    std::puts("Passed no-exceptions configuration, response, profile, numeric-limit, and expansion smoke checks.");
+    output = &previousOutput;
+    outputSize = 32;
+    requestedSize = 0;
+    check(!clienttelemetry::data::v3::Compress(invalidCompressed, sizeof(invalidCompressed), &output, outputSize, false,
+        [](size_t size) -> char* {
+            requestedSize = size;
+            return nullptr;
+        }), "compression allocation failure must return false");
+    check(requestedSize > sizeof(invalidCompressed), "compression failure injection must reach the allocator");
+    check(output == nullptr && outputSize == 0, "failed compression must clear output and its length");
+    output = &previousOutput;
+    outputSize = 32;
+    failNextNothrowArrayAllocation = true;
+    const bool compressed = clienttelemetry::data::v3::Compress(
+        invalidCompressed, sizeof(invalidCompressed), &output, outputSize, false);
+    check(!failNextNothrowArrayAllocation, "default compression must use the nothrow array allocator");
+    check(!compressed && output == nullptr && outputSize == 0,
+          "default compression must report allocation failure without exceptions");
+    output = &previousOutput;
+    outputSize = 32;
+    check(!clienttelemetry::data::v3::Compress(invalidCompressed, std::numeric_limits<size_t>::max(),
+                                               &output, outputSize, true),
+          "unrepresentable compression size must fail");
+    check(output == nullptr && outputSize == 0, "oversized compression must clear output and its length");
+    std::puts("Passed no-exceptions configuration, response, profile, numeric-limit, and compression smoke checks.");
     return EXIT_SUCCESS;
 }

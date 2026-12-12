@@ -191,6 +191,11 @@ constexpr const char* const DefaultBackoffConfig = "E,3000,300000,2,1";
 
         virtual bool isUploadInProgress() const;
 
+        /// <summary>
+        /// True while an HTTP upload is outstanding; a merely scheduled upload timer does not count.
+        /// </summary>
+        bool hasActiveUploads() const noexcept { return uploadCount() > 0; }
+
         virtual bool isPaused() const noexcept;
     };
 

@@ -63,15 +63,12 @@ namespace MAT_NS_BEGIN {
             // Perform upload only if not paused
             if ((timeoutInSec > 0) && (!tpm.isPaused()))
             {
-                // perform uploads if required
+                // LogManager teardown pauses activity before stopping the system, so the
+                // TPM cannot start new uploads here. Give requests already on the wire up to
+                // config[CFG_INT_MAX_TEARDOWN_TIME] to finish; queued records stay in storage.
                 stopTimes[0] = GetUptimeMs();
                 LOG_TRACE("Shutdown timer started...");
-                upload();
-                // Try to push thru as much data as possible.
-                // If either data is available for upload or
-                // If there's outstanding request (some records marked in-flight),
-                // then try to wait for up to config[CFG_INT_MAX_TEARDOWN_TIME]
-                while (storage.GetRecordCount() || tpm.isUploadInProgress() )
+                while (tpm.hasActiveUploads())
                 {
                     auto uploadTime = GetUptimeMs() - stopTimes[0];
                     if (uploadTime >= (1000L * timeoutInSec))
@@ -93,17 +90,16 @@ namespace MAT_NS_BEGIN {
                         LOG_TRACE("Shutdown timer expired, exiting...");
                         break;
                     }
-                    MAT::sleep(100);
-                    LOG_INFO("offline records=%zu, pending uploads=%zu", storage.GetRecordCount(), hcm.requestCount());
+                    MAT::sleep(10);
                 }
                 stopTimes[0] = GetUptimeMs() - stopTimes[0];
             }
 
             // cancel all pending and force-finish all uploads
             stopTimes[1] = GetUptimeMs();
-            // TODO: Should this still pause, since the TPM now has abort logic in addition to pause logic?
-            // hcm.cancelAllRequests is also part of pause, so the logic is definitely redundant. Issue 387
-            onPause();
+            // Pause the TPM directly: onPause() would spend another best-effort
+            // drain budget before the blocking cancellation below.
+            tpm.pause();
             hcm.cancelAllRequests();
             tpm.finishAllUploads();
             stopTimes[1] = GetUptimeMs() - stopTimes[1];

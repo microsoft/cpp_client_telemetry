@@ -464,7 +464,9 @@
     <ClCompile Include="$(ProjectDir)\NetworkDetectorTests.cpp" />
     <ClCompile Include="$(ProjectDir)\MsRootCertPolicyTests.cpp"/>
     <ClCompile Include="$(ProjectDir)\OacrTests.cpp" />
-    <ClCompile Include="$(ProjectDir)\OfflineStorageTests.cpp" />
+    <ClCompile Include="$(ProjectDir)\OfflineStorageTests.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="$(ProjectDir)\OfflineStorageTests_SQLite.cpp" />
     <ClCompile Include="$(ProjectDir)\PayloadDecoderTests.cpp" />
     <ClCompile Include="$(ProjectDir)\PackagerTests.cpp" />

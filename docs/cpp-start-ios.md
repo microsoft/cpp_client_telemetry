@@ -21,6 +21,9 @@ Run `build-ios.sh [clean] [release|debug] [arm64|arm64e]`.
 Run `./build-tests-ios.sh [release|debug] "<simulator name>"`.
 
 The script requires `python3` on `PATH` to parse `simctl --json` when resolving the simulator name.
+GoogleTest archives are written inside the CMake build directory, so separate
+macOS and simulator build directories do not overwrite each other's libraries.
+The checked-in Xcode test projects consume the default `out/` build directory.
 
 Example:
 
