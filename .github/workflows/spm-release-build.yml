@@ -1,0 +1,165 @@
+name: SPM release build
+
+# On a published SDK release, build MATTelemetry.xcframework.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "4-component release tag to publish for SPM (e.g. v3.10.161.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Serialize all SPM publications because different vX.Y.Z.W releases can map
+  # to the same X.Y.Z tag and release asset.
+  group: spm-build-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and validate SPM xcframework
+    # Skip drafts/pre-releases; always allow manual dispatch.
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'release' &&
+         github.event.release.draft == false &&
+         github.event.release.prerelease == false)
+      }}
+    runs-on: macos-15   # provides Xcode with Apple platform SDKs (xcodebuild, swift)
+    env:
+      ARTIFACT: MATTelemetry.xcframework.zip
+
+    steps:
+      - name: Resolve tag and derive SPM version
+        id: ver
+        env:
+          # Pass untrusted tag values through the environment rather than
+          # interpolating ${{ ... }} into the script body.
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-$INPUT_TAG}"
+
+          if [ -z "$TAG" ]; then
+            echo "::error::No release tag could be resolved."
+            exit 1
+          fi
+
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag '$TAG' is not a 4-component version tag (expected vX.Y.Z.W)."
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          SPM_VERSION="${VERSION%.*}"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "spm_version=$SPM_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG -> SPM tag $SPM_VERSION"
+
+      - name: Checkout the release tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ steps.ver.outputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+          # The private lib/modules submodule is intentionally NOT fetched; the
+          # xcframework ships the core SDK + Obj-C wrappers, matching the vcpkg
+          # port (the optional modules are excluded there too).
+          submodules: false
+
+      - name: Verify release checkout
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          tag_commit="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          checkout_commit="$(git rev-parse HEAD)"
+
+          if [[ "$tag_commit" != "$checkout_commit" ]]; then
+            echo "::error::Checked-out commit $checkout_commit does not match tag commit $tag_commit"
+            exit 1
+          fi
+
+          echo "Verified $RELEASE_TAG at $checkout_commit"
+
+      - name: Build MATTelemetry.xcframework
+        run: |
+          set -euo pipefail
+          chmod +x tools/apple/build-xcframework.sh
+          tools/apple/build-xcframework.sh release
+          test -f "build/apple/$ARTIFACT"
+
+      - name: Validate local SwiftPM package consumption
+        env:
+          MATSDK_SPM_USE_LOCAL_XCFRAMEWORK: "1"
+        run: |
+          set -euo pipefail
+
+          swift package dump-package > package.json
+
+          python3 - <<'PY'
+          import json
+
+          expected = {
+              "ios": "13.0",
+              "maccatalyst": "14.0",
+              "macos": "10.15",
+              "visionos": "1.0",
+          }
+
+          with open("package.json", encoding="utf-8") as f:
+              platforms = {
+                  item["platformName"]: item["version"]
+                  for item in json.load(f)["platforms"]
+              }
+
+          if platforms != expected:
+              raise SystemExit(f"Unexpected Package.swift platforms: {platforms}")
+          PY
+
+          swift build
+          xcodebuild -scheme OneDSSwift -destination 'generic/platform=iOS Simulator' build
+          xcodebuild -scheme OneDSSwift -destination 'platform=macOS,variant=Mac Catalyst' build
+          xcodebuild -scheme OneDSSwift -destination 'generic/platform=visionOS Simulator' build
+
+      - name: Compute SPM checksum
+        id: sum
+        run: |
+          set -euo pipefail
+          checksum="$(swift package compute-checksum "build/apple/$ARTIFACT")"
+          echo "checksum=$checksum" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare publication artifact
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          SPM_VERSION: ${{ steps.ver.outputs.spm_version }}
+          CHECKSUM: ${{ steps.sum.outputs.checksum }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/spm-out"
+          cp "build/apple/$ARTIFACT" "$RUNNER_TEMP/spm-out/"
+
+          {
+            echo "RELEASE_TAG=$RELEASE_TAG"
+            echo "SPM_VERSION=$SPM_VERSION"
+            echo "CHECKSUM=$CHECKSUM"
+          } > "$RUNNER_TEMP/spm-out/metadata"
+
+      - name: Upload publication artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: spm-release-${{ github.run_id }}
+          path: ${{ runner.temp }}/spm-out/
+          if-no-files-found: error
+          retention-days: 3

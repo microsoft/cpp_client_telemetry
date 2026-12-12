@@ -1,0 +1,31 @@
+name: SPM package validation (xcframework)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - Package.swift
+      - wrappers/swift/**
+      - tools/apple/**
+      - tests/apple/**
+      - .github/workflows/spm-package-validation.yml
+      - .github/workflows/spm-release-build.yml
+      - .github/workflows/spm-release-publish.yml
+
+permissions:
+  contents: read
+
+jobs:
+  package-consumption:
+    name: Validate released SwiftPM binary
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Test hosted and local manifest selection
+        run: python3 tests/apple/test-spm-package.py
+
+      - name: Build Swift wrapper against the official release
+        run: swift build
